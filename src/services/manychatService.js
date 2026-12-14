@@ -29,13 +29,13 @@ function formatearCelularWhatsApp(celular) {
  * Llama a la API de ManyChat. No usa los códigos de estado HTTP para detectar errores
  * porque ManyChat devuelve detalles del error en el body (status: "error").
  */
-async function manychatRequest(path, body, method = 'POST') {
+async function manychatRequest(path, body, method = 'POST', timeout = 10000) {
     const config = {
         headers: {
             Authorization: `Bearer ${MANYCHAT_API_KEY}`,
             'Content-Type': 'application/json',
         },
-        timeout: 10000,
+        timeout,
         validateStatus: () => true,
     };
     const { data } = method === 'GET'

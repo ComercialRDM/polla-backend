@@ -559,12 +559,36 @@ async function registrarRespuesta(envio, respuesta) {
     }
 }
 
+// Envía las imágenes en tandas de 5 (con muchas boletas ManyChat tarda más de 10 s).
+// Si una tanda falla, deja imagenes_en en NULL para que el siguiente botón reintente.
+async function enviarImagenes(envio, numeros, respuesta) {
+    try {
+        const { rows } = await pool.query('SELECT token_publico FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[]) ORDER BY numero', [numeros]);
+        for (let i = 0; i < rows.length; i += 5) {
+            const r = await manychatRequest('/fb/sending/sendContent', {
+                subscriber_id: envio.subscriber_id,
+                data: { version: 'v2', content: { type: 'whatsapp', messages: rows.slice(i, i + 5).map((b) => ({ type: 'image', url: urlImagen(b.token_publico) })) } },
+            }, 'POST', 45000);
+            if (r?.status !== 'success') throw new Error(`sendContent tanda ${i / 5 + 1}: ${JSON.stringify(r).slice(0, 300)}`);
+        }
+        if (!envio.es_prueba) {
+            await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) SELECT unnest($1::int[]), 'oficial_imagenes_enviadas', $2, 'cliente'`,
+                [numeros, `Botón ${respuesta}`]);
+        }
+    } catch (err) {
+        console.error(`[rifa-oficial] imágenes envío ${envio.id}:`, err.message);
+        await pool.query(`UPDATE rifa_oficial_envios SET imagenes_en = NULL, detalle = $2 WHERE id = $1`,
+            [envio.id, `Error enviando imágenes: ${err.message}`.slice(0, 500)]).catch(() => {});
+    }
+}
+
 // POST /webhook/respuesta — lo llama el flow de ManyChat en cada botón.
 // body: { subscriber_id, respuesta: 'ver' | 'ok' | 'error' | 'duda' | 'entendido' }.
 // Las plantillas son solo texto (ManyChat no permite una imagen distinta por contacto
 // en el encabezado), así que el sistema envía TODAS las imágenes la primera vez que el
 // cliente toca un botón. 'ver' ("Ver mis boletas") solo envía las imágenes —puede
 // reenviarlas si pasaron 2 min— y no cuenta como respuesta; las demás se registran.
+// Se registra y se responde a ManyChat de inmediato; las imágenes salen después.
 publicRouter.post('/webhook/respuesta', verificarSecreto, async (req, res) => {
     try {
         const respuesta = ['ver', 'ok', 'error', 'duda', 'entendido'].includes(req.body?.respuesta) ? req.body.respuesta : 'duda';
@@ -574,31 +598,22 @@ publicRouter.post('/webhook/respuesta', verificarSecreto, async (req, res) => {
              ORDER BY creado_en DESC LIMIT 1`, [String(req.body?.subscriber_id || '')]
         );
         if (!envio) return res.json({ success: false, mensaje: 'sin_envio' });
-        let imagenes = 0;
+        let numeros = [];
         if (!envio.imagenes_en || (respuesta === 'ver' && envio.puede_reenviar)) {
-            const numeros = [...envio.numeros, ...(envio.tipo === 'ajuste' ? (envio.anuladas || []) : [])];
-            const { rows } = await pool.query('SELECT token_publico FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[]) ORDER BY numero', [numeros]);
-            if (rows.length) {
-                const r = await manychatRequest('/fb/sending/sendContent', {
-                    subscriber_id: envio.subscriber_id,
-                    data: { version: 'v2', content: { type: 'whatsapp', messages: rows.map((b) => ({ type: 'image', url: urlImagen(b.token_publico) })) } },
-                });
-                if (r?.status !== 'success') throw new Error(`sendContent: ${JSON.stringify(r)}`);
-                imagenes = rows.length;
-            }
-            await pool.query('UPDATE rifa_oficial_envios SET imagenes_en = NOW() WHERE id = $1', [envio.id]);
-            if (!envio.es_prueba) {
-                await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) SELECT unnest($1::int[]), 'oficial_imagenes_enviadas', $2, 'cliente'`,
-                    [numeros, `Botón ${respuesta}`]);
-            }
+            // Reserva el envío de imágenes (evita duplicados si el cliente toca dos botones seguidos).
+            const { rowCount } = await pool.query(
+                `UPDATE rifa_oficial_envios SET imagenes_en = NOW() WHERE id = $1
+                   AND (imagenes_en IS NULL OR ($2 AND imagenes_en < NOW() - INTERVAL '2 minutes'))`, [envio.id, respuesta === 'ver']);
+            if (rowCount) numeros = [...envio.numeros, ...(envio.tipo === 'ajuste' ? (envio.anuladas || []) : [])];
         }
         if (respuesta !== 'ver') await registrarRespuesta(envio, respuesta);
-        // Pausa para que las imágenes lleguen antes del siguiente mensaje del flow.
-        if (imagenes) await new Promise((ok) => setTimeout(ok, 2500));
-        return res.json({ success: true, imagenes });
+        res.json({ success: true, imagenes: numeros.length });
+        if (numeros.length) await enviarImagenes(envio, numeros, respuesta);
+        return undefined;
     } catch (err) {
         console.error('[rifa-oficial] webhook respuesta:', err.message);
-        return res.status(500).json({ success: false });
+        if (!res.headersSent) res.status(500).json({ success: false });
+        return undefined;
     }
 });
 
