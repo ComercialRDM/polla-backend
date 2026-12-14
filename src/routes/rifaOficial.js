@@ -90,7 +90,7 @@ const MAX_POR_LLAMADA = 10;
 const CAMPOS = [
     { name: 'rifa_nombre', description: 'Sorteo iPhone: nombre del cliente' },
     { name: 'rifa_boletas', description: 'Sorteo iPhone: números de boleta oficiales (ej. 087 y 088)' },
-    { name: 'rifa_boleta_url', description: 'Sorteo iPhone: URL de la imagen de la primera boleta oficial' },
+    { name: 'rifa_boleta_url', description: 'Sorteo iPhone: URL de la imagen de la primera boleta oficial (referencia; la plantilla no lleva imagen)' },
     { name: 'rifa_ajuste_factura', description: 'Sorteo iPhone (ajuste): factura(s) con boleta adicional' },
     { name: 'rifa_ajuste_total', description: 'Sorteo iPhone (ajuste): total de la(s) factura(s)' },
     { name: 'rifa_ajuste_corresponden', description: 'Sorteo iPhone (ajuste): boletas que corresponden' },
@@ -560,23 +560,25 @@ async function registrarRespuesta(envio, respuesta) {
 }
 
 // POST /webhook/respuesta — lo llama el flow de ManyChat en cada botón.
-// body: { subscriber_id, respuesta: 'ok' | 'error' | 'duda' | 'entendido' }.
-// La primera vez envía el resto de imágenes (la plantilla solo lleva la primera;
-// la de ajuste no lleva ninguna) — fuera de la ventana de 24 h WhatsApp no deja
-// mandar imágenes hasta que el cliente responde.
+// body: { subscriber_id, respuesta: 'ver' | 'ok' | 'error' | 'duda' | 'entendido' }.
+// Las plantillas son solo texto (ManyChat no permite una imagen distinta por contacto
+// en el encabezado), así que el sistema envía TODAS las imágenes la primera vez que el
+// cliente toca un botón. 'ver' ("Ver mis boletas") solo envía las imágenes —puede
+// reenviarlas si pasaron 2 min— y no cuenta como respuesta; las demás se registran.
 publicRouter.post('/webhook/respuesta', verificarSecreto, async (req, res) => {
     try {
-        const respuesta = ['ok', 'error', 'duda', 'entendido'].includes(req.body?.respuesta) ? req.body.respuesta : 'duda';
+        const respuesta = ['ver', 'ok', 'error', 'duda', 'entendido'].includes(req.body?.respuesta) ? req.body.respuesta : 'duda';
         const { rows: [envio] } = await pool.query(
-            `SELECT * FROM rifa_oficial_envios WHERE subscriber_id = $1 AND canal = 'whatsapp' AND estado = 'enviado'
+            `SELECT *, (imagenes_en IS NULL OR imagenes_en < NOW() - INTERVAL '2 minutes') AS puede_reenviar
+               FROM rifa_oficial_envios WHERE subscriber_id = $1 AND canal = 'whatsapp' AND estado = 'enviado'
              ORDER BY creado_en DESC LIMIT 1`, [String(req.body?.subscriber_id || '')]
         );
         if (!envio) return res.json({ success: false, mensaje: 'sin_envio' });
         let imagenes = 0;
-        if (!envio.imagenes_en) {
-            const numeros = envio.tipo === 'ajuste' ? [...envio.numeros, ...(envio.anuladas || [])] : envio.numeros.slice(1);
-            if (numeros.length) {
-                const { rows } = await pool.query('SELECT token_publico FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[]) ORDER BY numero', [numeros]);
+        if (!envio.imagenes_en || (respuesta === 'ver' && envio.puede_reenviar)) {
+            const numeros = [...envio.numeros, ...(envio.tipo === 'ajuste' ? (envio.anuladas || []) : [])];
+            const { rows } = await pool.query('SELECT token_publico FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[]) ORDER BY numero', [numeros]);
+            if (rows.length) {
                 const r = await manychatRequest('/fb/sending/sendContent', {
                     subscriber_id: envio.subscriber_id,
                     data: { version: 'v2', content: { type: 'whatsapp', messages: rows.map((b) => ({ type: 'image', url: urlImagen(b.token_publico) })) } },
@@ -585,8 +587,13 @@ publicRouter.post('/webhook/respuesta', verificarSecreto, async (req, res) => {
                 imagenes = rows.length;
             }
             await pool.query('UPDATE rifa_oficial_envios SET imagenes_en = NOW() WHERE id = $1', [envio.id]);
+            if (!envio.es_prueba) {
+                await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) SELECT unnest($1::int[]), 'oficial_imagenes_enviadas', $2, 'cliente'`,
+                    [numeros, `Botón ${respuesta}`]);
+            }
         }
-        await registrarRespuesta(envio, respuesta);
+        if (respuesta !== 'ver') await registrarRespuesta(envio, respuesta);
+        // Pausa para que las imágenes lleguen antes del siguiente mensaje del flow.
         if (imagenes) await new Promise((ok) => setTimeout(ok, 2500));
         return res.json({ success: true, imagenes });
     } catch (err) {
