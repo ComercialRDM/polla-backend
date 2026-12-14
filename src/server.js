@@ -73,14 +73,19 @@ app.use(helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
     crossOriginEmbedderPolicy: false,
 }));
-app.use(cors({
-    origin: function (origin, callback) {
-        if (!origin) return callback(null, true);
-        if (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')) return callback(null, true);
-        if (origenesPermitidos.length === 0 || origenesPermitidos.includes(origin)) return callback(null, true);
-        callback(new Error('Not allowed by CORS'));
-    },
-    credentials: true,
+// Se permite también el propio dominio del backend: las páginas que sirve el
+// backend (p. ej. la confirmación de boletas por correo) envían formularios a sí
+// mismas y el navegador incluye el encabezado Origin.
+function origenPermitido(origin, host) {
+    if (!origin) return true;
+    if (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')) return true;
+    try { if (host && new URL(origin).host === host) return true; } catch { /* Origin mal formado */ }
+    return origenesPermitidos.length === 0 || origenesPermitidos.includes(origin);
+}
+app.use(cors((req, callback) => {
+    const origin = req.get('Origin');
+    if (!origenPermitido(origin, req.get('host'))) return callback(new Error('Not allowed by CORS'));
+    return callback(null, { origin: true, credentials: true });
 }));
 app.use(cookieParser());
 app.use(express.json({ limit: '2mb' }));

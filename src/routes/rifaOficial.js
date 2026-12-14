@@ -526,14 +526,22 @@ const publicRouter = express.Router();
 publicRouter.use(rateLimit({ windowMs: 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false }));
 publicRouter.use('/operador', operador);
 
-publicRouter.get('/:token.jpg', async (req, res) => {
+// Envuelve los handlers públicos: un error de BD responde 500 en vez de tumbar el proceso.
+const seguro = (fn) => async (req, res) => {
+    try { return await fn(req, res); } catch (err) {
+        console.error('[rifa-oficial] ruta pública:', err.message);
+        if (!res.headersSent) res.status(500).send('Error temporal. Intenta de nuevo en unos minutos.');
+    }
+};
+
+publicRouter.get('/:token.jpg', seguro(async (req, res) => {
     if (!/^[0-9a-f]{48}$/.test(req.params.token)) return res.status(404).end();
     const { rows } = await pool.query('SELECT imagen FROM rifa_boletas_oficiales WHERE token_publico = $1', [req.params.token]);
     if (!rows.length) return res.status(404).end();
     res.set('Content-Type', 'image/jpeg');
     res.set('Cache-Control', 'private, max-age=86400');
     return res.send(rows[0].imagen);
-});
+}));
 
 // Registra la respuesta en el envío y en las boletas; un "error" detiene el lote.
 async function registrarRespuesta(envio, respuesta) {
@@ -603,7 +611,7 @@ async function envioCorreoPorToken(token) {
     return envio || null;
 }
 
-publicRouter.get('/correo/:token', async (req, res) => {
+publicRouter.get('/correo/:token', seguro(async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const envio = await envioCorreoPorToken(req.params.token);
     if (!envio) return res.status(404).send(paginaCorreo('Enlace no válido', 'Este enlace no es válido.'));
@@ -618,9 +626,9 @@ publicRouter.get('/correo/:token', async (req, res) => {
             boton('ok', '✅ Confirmar: mis datos están bien', '#22c55e'))
         : paginaCorreo('¿Hay un error en tus datos?', 'Toca el botón para avisarnos. Revisaremos tus datos y te contactaremos.',
             boton('error', '❌ Sí, hay un error', '#ef4444')));
-});
+}));
 
-publicRouter.post('/correo/:token', express.urlencoded({ extended: false, limit: '1kb' }), async (req, res) => {
+publicRouter.post('/correo/:token', express.urlencoded({ extended: false, limit: '1kb' }), seguro(async (req, res) => {
     res.set('Cache-Control', 'no-store');
     const envio = await envioCorreoPorToken(req.params.token);
     if (!envio) return res.status(404).send(paginaCorreo('Enlace no válido', 'Este enlace no es válido.'));
@@ -629,6 +637,6 @@ publicRouter.post('/correo/:token', express.urlencoded({ extended: false, limit:
     return res.send(respuesta === 'ok'
         ? paginaCorreo('¡Listo! 🍀', 'Tus boletas oficiales quedaron confirmadas. ¡Mucha suerte en el sorteo!')
         : paginaCorreo('Gracias por avisarnos', 'Revisaremos tus datos y te contactaremos. Si quieres, escríbenos por WhatsApp al 323 383 3253.'));
-});
+}));
 
 module.exports = { publicRouter };
