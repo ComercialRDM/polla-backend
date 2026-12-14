@@ -620,6 +620,7 @@ async function envioCorreoPorToken(token) {
 
 publicRouter.get('/correo/:token', seguro(async (req, res) => {
     res.set('Cache-Control', 'no-store');
+    res.set('Referrer-Policy', 'same-origin'); // así el botón envía su propio Origin
     const envio = await envioCorreoPorToken(req.params.token);
     if (!envio) return res.status(404).send(paginaCorreo('Enlace no válido', 'Este enlace no es válido.'));
     if (envio.respuesta) {

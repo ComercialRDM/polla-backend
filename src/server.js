@@ -84,7 +84,10 @@ function origenPermitido(origin, host) {
 }
 app.use(cors((req, callback) => {
     const origin = req.get('Origin');
-    if (!origenPermitido(origin, req.get('host'))) return callback(new Error('Not allowed by CORS'));
+    // El formulario de confirmación del correo (página con Referrer-Policy: no-referrer)
+    // llega con "Origin: null"; esa ruta se autentica con el token del enlace.
+    const formularioCorreo = origin === 'null' && req.method === 'POST' && req.path.startsWith('/api/rifa/oficial/correo/');
+    if (!formularioCorreo && !origenPermitido(origin, req.get('host'))) return callback(new Error('Not allowed by CORS'));
     return callback(null, { origin: true, credentials: true });
 }));
 app.use(cookieParser());
