@@ -450,4 +450,58 @@ async function enviarCorreoBoletasRifa({ destinatario, nombre, numeros, facturas
     });
 }
 
-module.exports = { enviarCorreoBoletasRifa, diagnosticarCorreo, enviarCorreoRecuperacionAcceso, enviarCorreoBono, enviarCorreoNotificacionVoto, enviarCorreoRecompra, enviarCorreoResultadoPartido, enviarCorreoBackup, enviarCorreoResetPassword, enviarCorreoBonoColWinner, enviarCorreoResetLocalPassword, enviarCorreoChecklist, enviarCorreoOTP };
+// Boletas OFICIALES del sorteo (nueva fecha 29-ene-2027). tipo 'oficial' o 'ajuste'
+// (clientes de Aranjuez con una boleta adicional anulada). `valores` trae los
+// mismos textos que los campos de ManyChat (rifa_nombre, rifa_boletas, rifa_ajuste_*).
+async function enviarCorreoBoletaOficial({ destinatario, tipo, valores, adjuntos, linkOk, linkError, esPrueba }) {
+    const transporter = crearTransporter();
+    const esc = (t) => String(t || '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+    const v = Object.fromEntries(Object.entries(valores).map(([k, x]) => [k, esc(x)]));
+    const fecha = '<strong>viernes 29 de enero de 2027, 3:00 p. m.</strong>';
+    // Los valores vienen como "087" o "087, 088 y 090": con " y " es plural.
+    const varias = (x) => / y /.test(String(x || ''));
+    const pl = varias(valores.rifa_boletas);
+    const facPl = varias(valores.rifa_ajuste_factura);
+    const anPl = varias(valores.rifa_ajuste_anulada);
+    const cuerpo = tipo === 'ajuste' ? `
+        <p>¡Hola, <strong>${v.rifa_nombre}</strong>! Gracias por confiar en La Retoucherie de Manuela.</p>
+        <p>El sorteo del iPhone 18 Pro ahora es oficial, autorizado por Edusuerte, y será el ${fecha} en el C.C. Buenavista II.</p>
+        <p>Al revisar las boletas una por una, vimos que ${facPl
+            ? `tus facturas <strong>N.º ${v.rifa_ajuste_factura}</strong>, por <strong>${v.rifa_ajuste_total}</strong> respectivamente, alcanzaban para <strong>${v.rifa_ajuste_corresponden}</strong>, y por error te enviamos una boleta adicional en cada una`
+            : `tu factura <strong>N.º ${v.rifa_ajuste_factura}</strong>, por <strong>${v.rifa_ajuste_total}</strong>, alcanzaba para <strong>${v.rifa_ajuste_corresponden}</strong>, y por error te enviamos una boleta adicional`}.
+           Las reglas del sorteo dan 1 boleta por cada $100.000 en una misma factura.</p>
+        <p>${pl ? 'Tus boletas oficiales son' : 'Tu boleta oficial es la'}: <strong>N.º ${v.rifa_boletas}</strong>. ${pl ? 'Conservan' : 'Conserva'} el mismo número que ya tenías.
+           ${anPl ? `Las boletas adicionales (<strong>N.º ${v.rifa_ajuste_anulada}</strong>) quedan anuladas.` : `La boleta adicional (<strong>N.º ${v.rifa_ajuste_anulada}</strong>) queda anulada.`}</p>
+        <p>Queremos que tengas total claridad y tranquilidad. Si tienes cualquier duda, escríbenos y con gusto te explicamos. 💛</p>
+        <p>🧵 Recuerda: tus arreglos hasta el 28 de enero te dan más boletas.</p>` : `
+        <p>¡Hola, <strong>${v.rifa_nombre}</strong>! 🎉 Gracias por confiar en La Retoucherie de Manuela para tus arreglos.</p>
+        <p>Te tenemos una gran noticia: muchos de ustedes nos lo pidieron y <strong>ampliamos el sorteo del iPhone 18 Pro</strong>. Ahora tienes más tiempo para seguir participando y acumular más boletas.</p>
+        <p>📅 <strong>Nueva fecha del sorteo:</strong> ${fecha}<br>📍 C.C. Buenavista II, Barranquilla<br>✅ Sorteo autorizado por Edusuerte</p>
+        <p>Te enviamos ${pl ? '<strong>tus boletas oficiales</strong>, con los mismos números' : '<strong>tu boleta oficial</strong>, con el mismo número'} que ya tenías: <strong>N.º ${v.rifa_boletas}</strong>.
+           ${pl ? 'Las boletas que recibiste antes quedan como informativas; las que participan son estas.' : 'La boleta que recibiste antes queda como informativa; la que participa es esta.'}</p>
+        <p>🧵 ¿Tienes prendas por arreglar? Por cada $100.000 en una misma factura recibes 1 boleta más. Tus facturas hasta el 28 de enero participan.</p>`;
+    const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #18181b;">
+        ${esPrueba ? '<p style="background:#fef3c7;padding:8px 12px;border-radius:8px;font-size:12px;">🧪 PRUEBA — así le llegará el correo al cliente.</p>' : ''}
+        <h1 style="color: #b8860b; margin-bottom: 4px;">🎟️ ${pl ? 'Tus boletas oficiales' : 'Tu boleta oficial'} del sorteo iPhone 18 Pro</h1>
+        ${cuerpo}
+        <p>${pl ? 'Tus boletas oficiales van adjuntas' : 'Tu boleta oficial va adjunta'} (imagen y PDF). ¿Tus datos (nombre, cédula, factura y correo) están correctos?</p>
+        <p style="text-align: center; margin: 20px 0;">
+            <a href="${linkOk}" style="background:#22c55e;color:#fff;font-weight:bold;padding:12px 22px;border-radius:999px;text-decoration:none;margin:4px;display:inline-block;">✅ Mis datos están bien</a>
+            <a href="${linkError}" style="background:#ef4444;color:#fff;font-weight:bold;padding:12px 22px;border-radius:999px;text-decoration:none;margin:4px;display:inline-block;">❌ Hay un error</a>
+        </p>
+        <p style="font-size: 12px; color: #71717a;">Sorteo autorizado por Edusuerte, Resolución No. 103 del 1 de diciembre de 2026. Organiza DANDE PRODUCTIONS S.A.S.<br>
+           Si tienes dudas, escríbenos por WhatsApp al 323 383 3253.<br>La Retoucherie de Manuela · www.ganaconretoucherie.com<br>
+           Si no quieres recibir más correos sobre el sorteo, responde a este correo con la palabra SALIR.</p>
+    </div>`;
+    return transporter.sendMail({
+        from: process.env.MAIL_FROM,
+        to: destinatario,
+        ...(esPrueba ? {} : { bcc: BCC_COMERCIAL }),
+        subject: `${esPrueba ? '[PRUEBA] ' : ''}🎟️ ${pl ? 'Tus boletas oficiales' : 'Tu boleta oficial'} del sorteo iPhone 18 Pro${tipo === 'ajuste' ? '' : ': ¡ampliamos la fecha!'}`,
+        html,
+        attachments: adjuntos,
+    });
+}
+
+module.exports = { enviarCorreoBoletaOficial, enviarCorreoBoletasRifa, diagnosticarCorreo, enviarCorreoRecuperacionAcceso, enviarCorreoBono, enviarCorreoNotificacionVoto, enviarCorreoRecompra, enviarCorreoResultadoPartido, enviarCorreoBackup, enviarCorreoResetPassword, enviarCorreoBonoColWinner, enviarCorreoResetLocalPassword, enviarCorreoChecklist, enviarCorreoOTP };

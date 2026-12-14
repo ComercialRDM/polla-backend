@@ -5,6 +5,7 @@ const pool = require('../db');
 const BLOQUEOS = {
     ENVIO_WHATSAPP: 4242101,
     ENVIO_CORREO: 4242102,
+    ENVIO_OFICIAL: 4242103,
 };
 
 // Ejecuta `fn` solo si nadie más tiene la clave, en cualquier instancia del

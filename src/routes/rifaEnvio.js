@@ -182,6 +182,23 @@ async function buscarPorNombre(cliente, actor) {
     return null;
 }
 
+// ID de ManyChat del cliente: 1) registrado a mano para su celular (la API de
+// ManyChat no siempre encuentra contactos de WhatsApp por número), 2) búsqueda
+// por número, 3) búsqueda por nombre con el mismo celular. Lanza error si no aparece.
+async function resolverSubscriber(cliente, actor) {
+    const { rows: m } = await pool.query('SELECT subscriber_id FROM rifa_contactos_manychat WHERE celular = $1',
+        [String(cliente.celular).replace(/\D/g, '').slice(-10)]);
+    let subscriberId = m[0]?.subscriber_id || null;
+    let diag = null;
+    if (!subscriberId) ({ subscriberId, diagnostico: diag } = await obtenerSubscriberId(cliente.celular));
+    if (!subscriberId) subscriberId = await buscarPorNombre(cliente, actor);
+    if (!subscriberId) {
+        const motivo = diag?.crear?.message || diag?.crear?.details?.messages?.[0]?.message || '';
+        throw new Error(`No se encontró el contacto en ManyChat${motivo ? ` (${String(motivo).slice(0, 160)})` : ''}. Registra su ID de ManyChat en la bitácora.`);
+    }
+    return String(subscriberId);
+}
+
 async function asegurarTokens(numeros) {
     for (const n of numeros) {
         await pool.query('UPDATE rifa_boletas SET token_publico = $2 WHERE numero = $1 AND token_publico IS NULL',
@@ -248,20 +265,7 @@ async function enviarACliente(cliente, { flowNs, prueba, actor, tipo = 'boletas'
         [cliente.cedula, destinoCel, cliente.numeros, prueba, actor, tipo]
     );
     try {
-        if (!subscriberId) {
-            // 1) ID de ManyChat registrado a mano para este celular (la API de
-            //    ManyChat no siempre encuentra contactos de WhatsApp por número).
-            const { rows: m } = await pool.query('SELECT subscriber_id FROM rifa_contactos_manychat WHERE celular = $1',
-                [String(cliente.celular).replace(/\D/g, '').slice(-10)]);
-            subscriberId = m[0]?.subscriber_id || null;
-        }
-        let diag = null;
-        if (!subscriberId) ({ subscriberId, diagnostico: diag } = await obtenerSubscriberId(cliente.celular));
-        if (!subscriberId) subscriberId = await buscarPorNombre(cliente, actor);
-        if (!subscriberId) {
-            const motivo = diag?.crear?.message || diag?.crear?.details?.messages?.[0]?.message || '';
-            throw new Error(`No se encontró el contacto en ManyChat${motivo ? ` (${String(motivo).slice(0, 160)})` : ''}. Registra su ID de ManyChat en la bitácora.`);
-        }
+        if (!subscriberId) subscriberId = await resolverSubscriber(cliente, actor);
         await pool.query('UPDATE rifa_envios SET subscriber_id = $2 WHERE id = $1', [envio.id, String(subscriberId)]);
 
         const cancelado = await suscripcionCancelada(subscriberId);
@@ -503,13 +507,15 @@ async function verificarSecreto(req, res, next) {
 
 async function ultimoEnvio(subscriberId) {
     const { rows } = await pool.query(
-        `SELECT * FROM rifa_envios WHERE subscriber_id = $1 AND estado IN ('enviado', 'entregado') ORDER BY creado_en DESC LIMIT 1`,
+        `SELECT * FROM rifa_envios WHERE subscriber_id = $1 AND estado IN ('enviado', 'entregado')
+           AND tipo IN ('boletas', 'recordatorio') ORDER BY creado_en DESC LIMIT 1`,
         [String(subscriberId || '')]
     );
     return rows[0] || null;
 }
 
-// POST /webhook/ver — lo llama el flow al tocar "Ver mis boletas".
+// POST /webhook/ver — lo llama el flow al tocar "Ver mis boletas" (solo envíos
+// de las boletas anteriores; las oficiales tienen su propio webhook en rifaOficial.js).
 // body: { subscriber_id }. Envía las imágenes y registra la entrega.
 publicRouter.post('/webhook/ver', verificarSecreto, async (req, res) => {
     try {
@@ -569,4 +575,8 @@ publicRouter.post('/webhook/confirmar', verificarSecreto, async (req, res) => {
     }
 });
 
-module.exports = { adminRouter, publicRouter };
+module.exports = {
+    adminRouter, publicRouter,
+    // Compartido con el envío de boletas oficiales (rifaOficial.js).
+    interno: { resolverSubscriber, suscripcionCancelada, nombreSaludo, verificarSecreto },
+};

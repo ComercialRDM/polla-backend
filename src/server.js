@@ -27,6 +27,7 @@ const { adminRouter: marcasAdminRouter, publicRouter: marcasPublicRouter } = req
 const rifaRouter = require('./routes/rifa');
 const { adminRouter: rifaEnvioAdminRouter, publicRouter: rifaPublicRouter } = require('./routes/rifaEnvio');
 const rifaIntegracionRouter = require('./routes/rifaIntegracion');
+const { publicRouter: rifaOficialPublicRouter } = require('./routes/rifaOficial');
 const cuentaRouter = require('./routes/cuenta');
 const { adminRouter: rifaCorreoAdminRouter, publicRouter: rifaCorreoPublicRouter } = require('./routes/rifaCorreo');
 const { registrarEvento: registrarAlerta } = require('./services/alertaService');
@@ -104,6 +105,7 @@ app.use('/api/admin/rifa', rifaRouter);
 app.use('/api/cuenta', cuentaRouter);
 app.use('/api/rifa/integracion', rifaIntegracionRouter);
 app.use('/api/rifa/correo', rifaCorreoPublicRouter);
+app.use('/api/rifa/oficial', rifaOficialPublicRouter);
 app.use('/api/rifa', rifaPublicRouter);
 app.use('/api/admin', adminLimiter, adminRouter);
 app.use('/api/admin/simulador', adminLimiter, simuladorRouter);
