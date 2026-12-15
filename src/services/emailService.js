@@ -504,4 +504,35 @@ async function enviarCorreoBoletaOficial({ destinatario, tipo, valores, adjuntos
     });
 }
 
-module.exports = { enviarCorreoBoletaOficial, enviarCorreoBoletasRifa, diagnosticarCorreo, enviarCorreoRecuperacionAcceso, enviarCorreoBono, enviarCorreoNotificacionVoto, enviarCorreoRecompra, enviarCorreoResultadoPartido, enviarCorreoBackup, enviarCorreoResetPassword, enviarCorreoBonoColWinner, enviarCorreoResetLocalPassword, enviarCorreoChecklist, enviarCorreoOTP };
+// Recordatorio (una sola vez) para quien recibió sus boletas oficiales por correo y
+// todavía no confirmó sus datos. No reenvía adjuntos: solo los botones de confirmación.
+async function enviarCorreoRecordatorioOficial({ destinatario, nombre, boletas, linkOk, linkError, esPrueba }) {
+    const transporter = crearTransporter();
+    const esc = (t) => String(t || '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+    const pl = / y /.test(String(boletas || ''));
+    const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #18181b;">
+        ${esPrueba ? '<p style="background:#fef3c7;padding:8px 12px;border-radius:8px;font-size:12px;">🧪 PRUEBA — así le llegará el recordatorio al cliente.</p>' : ''}
+        <h1 style="color: #b8860b; margin-bottom: 4px;">Confirma tus datos del sorteo</h1>
+        <p>Hola, <strong>${esc(nombre)}</strong>.</p>
+        <p>Hace unos días te enviamos ${pl ? 'tus boletas oficiales' : 'tu boleta oficial'} <strong>N.º ${esc(boletas)}</strong> del sorteo autorizado por Edusuerte (Resolución 103 de 2026), que se realizará el viernes 29 de enero de 2027.</p>
+        <p>Para que tu participación quede en orden, por favor confírmanos si tus datos (nombre, cédula, factura y correo) están correctos. Solo toma un clic:</p>
+        <p style="text-align: center; margin: 20px 0;">
+            <a href="${linkOk}" style="background:#22c55e;color:#fff;font-weight:bold;padding:12px 22px;border-radius:999px;text-decoration:none;margin:4px;display:inline-block;">✅ Mis datos están bien</a>
+            <a href="${linkError}" style="background:#ef4444;color:#fff;font-weight:bold;padding:12px 22px;border-radius:999px;text-decoration:none;margin:4px;display:inline-block;">❌ Hay un error</a>
+        </p>
+        <p>Si no encuentras el correo anterior con ${pl ? 'tus boletas' : 'tu boleta'}, escríbenos y te ${pl ? 'las' : 'la'} enviamos de nuevo.</p>
+        <p style="font-size: 12px; color: #71717a;">Organiza DANDE PRODUCTIONS S.A.S. · Sorteo autorizado por Edusuerte, Resolución No. 103 del 1 de diciembre de 2026.<br>
+           Si tienes dudas, escríbenos por WhatsApp al 323 383 3253.<br>La Retoucherie de Manuela · www.ganaconretoucherie.com<br>
+           Si no quieres recibir más correos sobre el sorteo, responde a este correo con la palabra SALIR.</p>
+    </div>`;
+    return transporter.sendMail({
+        from: process.env.MAIL_FROM,
+        to: destinatario,
+        ...(esPrueba ? {} : { bcc: BCC_COMERCIAL }),
+        subject: `${esPrueba ? '[PRUEBA] ' : ''}Recordatorio: confirma tus datos del sorteo`,
+        html,
+    });
+}
+
+module.exports = { enviarCorreoBoletaOficial, enviarCorreoRecordatorioOficial, enviarCorreoBoletasRifa, diagnosticarCorreo, enviarCorreoRecuperacionAcceso, enviarCorreoBono, enviarCorreoNotificacionVoto, enviarCorreoRecompra, enviarCorreoResultadoPartido, enviarCorreoBackup, enviarCorreoResetPassword, enviarCorreoBonoColWinner, enviarCorreoResetLocalPassword, enviarCorreoChecklist, enviarCorreoOTP };
