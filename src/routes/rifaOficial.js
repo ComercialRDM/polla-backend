@@ -325,6 +325,7 @@ operador.get('/resumen', async (req, res) => {
             interruptor: (await config('oficial_envio'))?.valor || 'pausado',
             flow_ns_oficial: (await config('flow_ns_oficial'))?.valor || null,
             flow_ns_oficial_ajuste: (await config('flow_ns_oficial_ajuste'))?.valor || null,
+            flow_ns_oficial_confirmar: (await config('flow_ns_oficial_confirmar'))?.valor || null,
             carga, whatsapp: wa, correo: co, respuestas: resp, lotes, pruebas,
         });
     } catch (err) {
@@ -336,7 +337,7 @@ operador.get('/resumen', async (req, res) => {
 // POST /config — body: { flow_ns_oficial?, flow_ns_oficial_ajuste?, interruptor?: 'activo'|'pausado' }
 operador.post('/config', async (req, res) => {
     const b = req.body || {};
-    for (const k of ['flow_ns_oficial', 'flow_ns_oficial_ajuste']) {
+    for (const k of ['flow_ns_oficial', 'flow_ns_oficial_ajuste', 'flow_ns_oficial_confirmar']) {
         if (b[k] === undefined) continue;
         if (!/^content[0-9_]+$/.test(String(b[k]))) return res.status(400).json({ success: false, error: `${k} inválido` });
         await guardarConfig(k, String(b[k]));
@@ -448,10 +449,20 @@ async function pruebaValidada(tipo, canal) {
     }
     const flow = await config(claveFlow(tipo));
     if (!flow) return false;
-    // La prueba debe ser posterior al último cambio del flow_ns.
+    let desde = flow.actualizado_en;
+    let respuestas = ['ok', 'error', 'duda', 'entendido'];
+    if (tipo === 'oficial') {
+        // El normal necesita también el flow de confirmación, y la prueba debe haber
+        // llegado hasta él (respuesta ok/error, que solo existen en ese flow).
+        const confirmar = await config('flow_ns_oficial_confirmar');
+        if (!confirmar) return false;
+        if (confirmar.actualizado_en > desde) desde = confirmar.actualizado_en;
+        respuestas = ['ok', 'error'];
+    }
+    // La prueba debe ser posterior al último cambio de los flow_ns.
     const { rows } = await pool.query(
         `SELECT 1 FROM rifa_oficial_envios WHERE es_prueba AND canal = 'whatsapp' AND tipo = $1
-           AND respuesta IS NOT NULL AND creado_en > $2 LIMIT 1`, [tipo, flow.actualizado_en]
+           AND respuesta = ANY($3::text[]) AND creado_en > $2 LIMIT 1`, [tipo, desde, respuestas]
     );
     return rows.length > 0;
 }
@@ -559,6 +570,8 @@ async function registrarRespuesta(envio, respuesta) {
     }
 }
 
+const PAUSA_ANTES_DE_CONFIRMAR = Number(process.env.RIFA_PAUSA_CONFIRMAR_MS || 6000);
+
 // Envía las imágenes en tandas de 5 (con muchas boletas ManyChat tarda más de 10 s).
 // Si una tanda falla, deja imagenes_en en NULL para que el siguiente botón reintente.
 async function enviarImagenes(envio, numeros, respuesta) {
@@ -570,6 +583,15 @@ async function enviarImagenes(envio, numeros, respuesta) {
                 data: { version: 'v2', content: { type: 'whatsapp', messages: rows.slice(i, i + 5).map((b) => ({ type: 'image', url: urlImagen(b.token_publico) })) } },
             }, 'POST', 45000);
             if (r?.status !== 'success') throw new Error(`sendContent tanda ${i / 5 + 1}: ${JSON.stringify(r).slice(0, 300)}`);
+        }
+        // La pregunta "¿Tus datos están correctos?" sale DESPUÉS de las boletas, desde
+        // un flow aparte; la pausa deja que WhatsApp entregue las imágenes primero.
+        if (envio.tipo === 'oficial' && ['ver', 'duda'].includes(respuesta)) {
+            const confirmar = await config('flow_ns_oficial_confirmar');
+            if (!confirmar) throw new Error('Falta flow_ns_oficial_confirmar');
+            await new Promise((ok) => setTimeout(ok, PAUSA_ANTES_DE_CONFIRMAR));
+            const f = await manychatRequest('/fb/sending/sendFlow', { subscriber_id: envio.subscriber_id, flow_ns: confirmar.valor });
+            if (f?.status !== 'success') throw new Error(`sendFlow confirmar: ${JSON.stringify(f).slice(0, 300)}`);
         }
         if (!envio.es_prueba) {
             await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) SELECT unnest($1::int[]), 'oficial_imagenes_enviadas', $2, 'cliente'`,
