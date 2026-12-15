@@ -1,0 +1,16 @@
+Fuentes de la boleta OFICIAL del sorteo (src/services/rifaOficialImagen.js)
+
+LiberationSans-Bold.ttf y LiberationSans-Regular.ttf
+  Proyecto: Liberation Fonts 2.1.5 (https://github.com/liberationfonts/liberation-fonts)
+  Descarga: release oficial 2.1.5, archivo liberation-fonts-ttf-2.1.5.tar.gz
+            (sha256 7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0)
+  Licencia: SIL Open Font License 1.1 (texto completo en LiberationSans-LICENSE.txt).
+            Permite usarlas, incrustarlas y redistribuirlas junto con el software;
+            no se pueden vender solas. No se modificaron.
+  Motivo:   son métricamente compatibles con Arial / Arial Bold (mismo ancho de
+            cada carácter), que es la fuente del generador original en Python
+            (reemision/generar_oficiales.py) y que no existe en Render (Linux).
+
+oficial_plantilla_3072.png
+  Plantilla Canva del sorteo (3072x2048), copia exacta de reemision/plantilla/canva_3072.png
+  (sha256 dbd42cbb143b423b82e9a48cddd3aaa834d302f00aea5f7e7839849f055ed40c).

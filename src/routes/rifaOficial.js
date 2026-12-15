@@ -7,7 +7,8 @@ const rifaAuth = require('../middleware/rifaAuth');
 const { BLOQUEOS, conBloqueo } = require('../utils/bloqueo');
 const { registrarEvento: registrarAlerta } = require('../services/alertaService');
 const { obtenerIp } = require('../utils/request');
-const { enviarCorreoBoletaOficial, enviarCorreoRecordatorioOficial } = require('../services/emailService');
+const { enviarCorreoBoletaOficial, enviarCorreoBoletasNuevas, enviarCorreoRecordatorioOficial } = require('../services/emailService');
+const { pdfDeJpeg, completarOficialesFaltantes, boletasSinOficial, contarSinOficial } = require('../services/rifaOficialImagen');
 const {
     manychatRequest, cargarCamposCache, SUBSCRIBER_ID_COPIA_CONTROL, NUMERO_COPIA_CONTROL,
 } = require('../services/manychatService');
@@ -27,8 +28,18 @@ const { interno: { resolverSubscriber, suscripcionCancelada, nombreSaludo, verif
 //  - Quien canceló la suscripción en ManyChat (rifa_cancelados) no recibe nada.
 //  - Las imágenes oficiales vienen pregeneradas y con su sha256 (carga verificada).
 //
-// Tipos: 'oficial' (plantilla sorteo_boleta_oficial, imagen en el encabezado) y
-// 'ajuste' (plantilla sorteo_boleta_oficial_ajuste, clientes con una boleta anulada).
+// Tipos: 'oficial' (plantilla sorteo_boleta_oficial, imagen en el encabezado),
+// 'ajuste' (plantilla sorteo_boleta_oficial_ajuste, clientes con una boleta anulada) y
+// 'nuevas' (plantilla sorteo_boletas_nuevas_util): boletas emitidas EN VIVO después de
+// la reemisión (oficial generada por el backend: en_vivo). Solo lleva las boletas
+// oficiales del cliente que siguen pendientes por los dos canales (aunque ya haya
+// recibido otras antes), de cortes horarios ya cerrados, y solo en horario de oficina.
+// Los envíos marcan únicamente esas boletas. Quien aún no recibió la reemisión va
+// primero en un lote 'oficial'.
+//
+// Regla del concurso: todo lote va por WhatsApp Y correo (canales obligatorios). Un
+// cliente que solo tenga uno de los dos datos válidos recibe por el que tenga, y eso
+// se muestra en la propuesta y en la revisión del lote.
 
 pool.query(`
     CREATE TABLE IF NOT EXISTS rifa_boletas_oficiales (
@@ -117,12 +128,18 @@ pool.query(`
         creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS rifa_oficial_recordatorios_clave ON rifa_oficial_recordatorios (clave);
+    ALTER TABLE rifa_oficial_lotes ADD COLUMN IF NOT EXISTS numeros INTEGER[];
+    -- TRUE = oficial generada en vivo por el backend (boleta nueva, no de la reemisión).
+    ALTER TABLE rifa_boletas_oficiales ADD COLUMN IF NOT EXISTS en_vivo BOOLEAN NOT NULL DEFAULT FALSE;
 `).catch((err) => console.error('[rifa-oficial] Error migrando:', err.message));
 
 const BACKEND = () => process.env.BACKEND_URL || 'https://polla-backend-cz6u.onrender.com';
 const urlImagen = (token) => `${BACKEND()}/api/rifa/oficial/${token}.jpg`;
-const TIPOS = new Set(['oficial', 'ajuste']);
+const TIPOS = new Set(['oficial', 'ajuste', 'nuevas']);
 const CANALES = new Set(['whatsapp', 'correo']);
+// Regla del concurso: los lotes van SIEMPRE por los dos canales.
+const CANALES_LOTE = ['whatsapp', 'correo'];
+const canalesCompletos = (c) => Array.isArray(c) && c.length === 2 && CANALES_LOTE.every((x) => c.includes(x));
 const MAX_POR_LLAMADA = 10;
 const PAUSA_ENTRE_CLIENTES = Number(process.env.RIFA_PAUSA_ENTRE_CLIENTES_MS || 1500);
 // Parada automática: el lote/tanda se detiene al llegar a este % de fallos sobre sus clientes
@@ -133,6 +150,7 @@ const limiteFallos = (n) => Math.max(1, Math.ceil((n * MAX_FALLOS_PCT) / 100));
 const CAMPOS = [
     { name: 'rifa_nombre', description: 'Sorteo iPhone: nombre del cliente' },
     { name: 'rifa_boletas', description: 'Sorteo iPhone: números de boleta oficiales (ej. 087 y 088)' },
+    { name: 'rifa_cantidad', description: 'Sorteo iPhone (boletas nuevas): cuántas boletas nuevas recibe (ej. 2)' },
     { name: 'rifa_boleta_url', description: 'Sorteo iPhone: URL de la imagen de la primera boleta oficial (referencia; la plantilla no lleva imagen)' },
     { name: 'rifa_ajuste_factura', description: 'Sorteo iPhone (ajuste): factura(s) con boleta adicional' },
     { name: 'rifa_ajuste_total', description: 'Sorteo iPhone (ajuste): total de la(s) factura(s)' },
@@ -157,15 +175,17 @@ async function guardarConfig(clave, valor) {
          ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, actualizado_en = NOW()`, [clave, valor]
     );
 }
-const claveFlow = (tipo) => (tipo === 'ajuste' ? 'flow_ns_oficial_ajuste' : 'flow_ns_oficial');
+const FLOWS = { oficial: 'flow_ns_oficial', ajuste: 'flow_ns_oficial_ajuste', nuevas: 'flow_ns_oficial_nuevas' };
+const claveFlow = (tipo) => FLOWS[tipo] || 'flow_ns_oficial';
 
 // Un cliente = una cédula (o, si no tiene, su celular). Incluye las boletas
 // oficiales anuladas (las del ajuste de Aranjuez) aparte de las válidas.
 const SQL_CLIENTES = `
     WITH b AS (
-        SELECT rb.numero, rb.factura, rb.sede, rb.nombre, rb.cedula, rb.celular, rb.correo,
+        SELECT rb.numero, rb.factura, rb.sede, rb.nombre, rb.cedula, rb.celular, rb.correo, rb.corte, rb.pago_pendiente, rb.revision_estado,
                COALESCE(NULLIF(TRIM(rb.cedula), ''), 'cel:' || RIGHT(REGEXP_REPLACE(COALESCE(rb.celular, ''), '[^0-9]', '', 'g'), 10)) AS clave,
-               o.anulada AS of_anulada, o.wa_estado, o.correo_estado, o.token_publico, o.ajuste_total, o.ajuste_corresponden
+               o.anulada AS of_anulada, o.wa_estado, o.correo_estado, o.token_publico, o.ajuste_total, o.ajuste_corresponden, o.en_vivo,
+               (o.wa_estado = 'pendiente' AND o.correo_estado = 'pendiente') AS sin_enviar
         FROM rifa_boletas rb JOIN rifa_boletas_oficiales o ON o.numero = rb.numero
         WHERE NOT rb.anulada OR o.anulada
     )
@@ -177,7 +197,14 @@ const SQL_CLIENTES = `
            ARRAY_AGG(DISTINCT factura) AS facturas, ARRAY_AGG(DISTINCT sede) AS sedes,
            BOOL_AND(wa_estado = 'pendiente') AS wa_pendiente, BOOL_AND(correo_estado = 'pendiente') AS correo_pendiente,
            JSON_AGG(JSON_BUILD_OBJECT('numero', numero, 'factura', factura, 'total', ajuste_total, 'corresponden', ajuste_corresponden))
-               FILTER (WHERE of_anulada) AS ajuste
+               FILTER (WHERE of_anulada) AS ajuste,
+           -- Boletas nuevas: oficiales generadas en vivo, válidas, que no han salido por ningún canal.
+           COALESCE(ARRAY_AGG(numero ORDER BY numero) FILTER (WHERE NOT of_anulada AND sin_enviar AND en_vivo), '{}') AS nuevas,
+           COALESCE(JSON_AGG(JSON_BUILD_OBJECT('numero', numero, 'corte', corte, 'pago_pendiente', pago_pendiente,
+                                               'revision', revision_estado, 'factura', factura, 'sede', sede) ORDER BY numero)
+               FILTER (WHERE NOT of_anulada AND sin_enviar AND en_vivo), '[]') AS nuevas_info,
+           COALESCE(BOOL_OR(of_anulada AND sin_enviar), FALSE) AS ajuste_pendiente,
+           COALESCE(BOOL_OR(NOT of_anulada AND sin_enviar AND NOT en_vivo), FALSE) AS reemision_pendiente
     FROM b GROUP BY clave`;
 
 async function clientes(claves) {
@@ -198,9 +225,16 @@ function problemasCliente(c, tipo, canales) {
     const p = [];
     if (c.cancelado) p.push('canceló la suscripción (no se le envía nada)');
     for (const r of c.retenidas || []) p.push(`boleta ${n3(r.numero)} retenida: ${r.motivo}`);
-    if (!c.numeros.length) p.push('sin boletas oficiales válidas');
+    if (!c.numeros.length) p.push(tipo === 'nuevas' ? 'sin boletas nuevas pendientes (de cortes cerrados)' : 'sin boletas oficiales válidas');
     if (tipo === 'oficial' && c.anuladas.length) p.push('tiene boletas anuladas: va en el lote de ajuste');
     if (tipo === 'ajuste' && !c.anuladas.length) p.push('no tiene boletas anuladas: va en un lote normal');
+    if (tipo === 'nuevas') {
+        if (c.ajuste_pendiente) p.push('tiene boletas anuladas sin el aviso de ajuste: va primero en el lote de ajuste');
+        // Quien aún no recibió las boletas de la reemisión va primero en un lote 'oficial'
+        // (ese mensaje explica la nueva fecha y lleva todas sus boletas, también las nuevas).
+        if (c.reemision_pendiente) p.push('tiene boletas de la reemisión sin enviar: va primero en un lote oficial');
+        for (const i of c.info_nuevas || []) if (i.revision === 'rechazada') p.push(`boleta ${n3(i.numero)} rechazada en la revisión`);
+    }
     if ((c.celulares || []).length > 1) p.push(`tiene ${c.celulares.length} celulares distintos`);
     if ((c.correos || []).length > 1) p.push(`tiene ${c.correos.length} correos distintos`);
     const puedeWa = canales.includes('whatsapp') && (c.celulares || []).length === 1 && celularValido(c.celulares[0]);
@@ -209,8 +243,85 @@ function problemasCliente(c, tipo, canales) {
     return p;
 }
 
+// Por qué canales puede recibir el cliente (para mostrarlo en la propuesta y el lote).
+function canalesCliente(c) {
+    const r = [];
+    if ((c.celulares || []).length === 1 && celularValido(c.celulares[0])) r.push('whatsapp');
+    if ((c.correos || []).length === 1 && correoValido(c.correos[0])) r.push('correo');
+    return r;
+}
+const avisoCanal = (cc) => (cc.length === 1 ? `solo ${cc[0] === 'whatsapp' ? 'WhatsApp (sin correo válido)' : 'correo (sin celular válido)'}` : null);
+
+// Vista del cliente para un tipo de lote. En 'nuevas' las boletas a enviar son SOLO las
+// oficiales que siguen pendientes por los dos canales, de cortes ya cerrados y (si el
+// lote ya fijó sus boletas al aprobarse) dentro de esa lista. Todas las funciones de
+// envío trabajan sobre c.numeros, así que marcan únicamente esas boletas.
+function paraTipo(c, tipo, { permitidas = null, ahora = new Date() } = {}) {
+    if (!c || tipo !== 'nuevas') return c;
+    const info = (c.nuevas_info || []).filter((i) => !permitidas || permitidas.has(i.numero));
+    const cerradas = info.filter((i) => !i.corte || new Date(i.corte) <= ahora);
+    const numeros = cerradas.map((i) => i.numero).sort((a, b) => a - b);
+    return {
+        ...c, numeros, anuladas: [], info_nuevas: cerradas, en_corte_abierto: info.length - cerradas.length,
+        ya_recibidas: c.numeros.filter((n) => !(c.nuevas || []).includes(n)),
+        wa_pendiente: numeros.length > 0, correo_pendiente: numeros.length > 0,
+    };
+}
+
+// Triple verificación de duplicados (factura, cédula y nombre) de las boletas que se
+// van a enviar, contra TODAS las boletas vigentes de las 3 sedes. Bloquea (problema):
+// una factura que ya tiene otra boleta enviada, con boletas de dos orígenes o con más
+// boletas de las que da su total. Solo avisa: la misma cédula en otras facturas (compra
+// nueva legítima) o el mismo nombre con otra cédula.
+async function verificarDuplicados(numeros) {
+    const r = new Map();
+    if (!numeros.length) return r;
+    const { rows } = await pool.query(
+        `WITH n AS (
+            SELECT rb.numero, rb.sede, rb.factura, REGEXP_REPLACE(rb.factura, '[^0-9]', '', 'g') AS fd,
+                   NULLIF(REGEXP_REPLACE(rb.cedula, '[^0-9]', '', 'g'), '') AS ced, UPPER(TRIM(rb.nombre)) AS nom
+              FROM rifa_boletas rb WHERE rb.numero = ANY($1::int[]))
+         SELECT n.numero, n.sede, n.factura,
+                (SELECT ARRAY_AGG(x.numero ORDER BY x.numero) FROM rifa_boletas x LEFT JOIN rifa_boletas_oficiales o ON o.numero = x.numero
+                  WHERE x.sede = n.sede AND REGEXP_REPLACE(x.factura, '[^0-9]', '', 'g') = n.fd AND x.numero <> n.numero AND NOT x.anulada
+                    AND (o.wa_estado = 'enviado' OR o.correo_estado = 'enviado' OR x.envio_estado IN ('enviado', 'entregado'))) AS fac_enviadas,
+                (SELECT COUNT(DISTINCT x.origen)::int FROM rifa_boletas x
+                  WHERE x.sede = n.sede AND REGEXP_REPLACE(x.factura, '[^0-9]', '', 'g') = n.fd AND NOT x.anulada) AS origenes,
+                (SELECT COUNT(*)::int FROM rifa_boletas x
+                  WHERE x.sede = n.sede AND REGEXP_REPLACE(x.factura, '[^0-9]', '', 'g') = n.fd AND NOT x.anulada) AS en_factura,
+                (SELECT FLOOR(f.total / 100000)::int FROM rifa_facturas f WHERE f.sede = n.sede AND f.numero_digitos = n.fd) AS corresponden,
+                (SELECT ARRAY_AGG(DISTINCT x.sede || ' ' || x.factura) FROM rifa_boletas x
+                  WHERE NOT x.anulada AND n.ced IS NOT NULL AND REGEXP_REPLACE(x.cedula, '[^0-9]', '', 'g') = n.ced
+                    AND NOT (x.sede = n.sede AND REGEXP_REPLACE(x.factura, '[^0-9]', '', 'g') = n.fd)) AS otras_facturas,
+                (SELECT ARRAY_AGG(DISTINCT x.cedula) FROM rifa_boletas x
+                  WHERE NOT x.anulada AND UPPER(TRIM(x.nombre)) = n.nom
+                    AND COALESCE(NULLIF(REGEXP_REPLACE(x.cedula, '[^0-9]', '', 'g'), ''), '-') <> COALESCE(n.ced, '-')) AS otras_cedulas
+           FROM n`, [numeros]
+    );
+    for (const x of rows) {
+        const problemas = [];
+        const avisos = [];
+        const fac = `${x.sede} ${x.factura}`;
+        if ((x.fac_enviadas || []).length) problemas.push(`boleta ${n3(x.numero)}: la factura ${fac} ya tiene boleta(s) enviada(s) (${x.fac_enviadas.map(n3).join(', ')}), posible duplicado`);
+        if (x.origenes > 1) problemas.push(`boleta ${n3(x.numero)}: la factura ${fac} tiene boletas de dos orígenes, posible duplicado`);
+        if (x.corresponden !== null && x.corresponden !== undefined && x.en_factura > x.corresponden) {
+            problemas.push(`boleta ${n3(x.numero)}: la factura ${fac} tiene ${x.en_factura} boletas y su total da ${x.corresponden}`);
+        }
+        if ((x.otras_facturas || []).length) avisos.push(`misma cédula en otras facturas: ${x.otras_facturas.join(', ')}`);
+        if ((x.otras_cedulas || []).length) avisos.push(`mismo nombre con otra cédula: ${x.otras_cedulas.join(', ')}`);
+        r.set(x.numero, { problemas, avisos });
+    }
+    return r;
+}
+
+const dupDe = (c, dup) => ({
+    problemas: c.numeros.flatMap((n) => dup.get(n)?.problemas || []),
+    avisos: [...new Set(c.numeros.flatMap((n) => dup.get(n)?.avisos || []))],
+});
+
 function valoresCampos(c, tipo) {
     const v = { rifa_nombre: nombreSaludo(c.nombre), rifa_boletas: unir(c.numeros.map(n3)) };
+    if (tipo === 'nuevas') v.rifa_cantidad = String(c.numeros.length);
     if (tipo === 'oficial') v.rifa_boleta_url = urlImagen(c.tokens[c.numeros[0]]);
     if (tipo === 'ajuste') {
         const aj = [...(c.ajuste || [])].sort((a, b) => a.numero - b.numero);
@@ -304,11 +415,18 @@ async function enviarCorreo(c, { tipo, prueba, actor, loteId, destinoPrueba }) {
         const { rows: imgs } = await pool.query(
             'SELECT numero, imagen, pdf FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[]) ORDER BY numero', [c.numeros] // las anuladas no se envían
         );
-        const adjuntos = imgs.flatMap((b) => [
-            { filename: `boleta_oficial_${n3(b.numero)}.jpg`, content: b.imagen, contentType: 'image/jpeg' },
-            ...(b.pdf ? [{ filename: `boleta_oficial_${n3(b.numero)}.pdf`, content: b.pdf, contentType: 'application/pdf' }] : []),
-        ]);
-        const info = await enviarCorreoBoletaOficial({
+        const adjuntos = imgs.flatMap((b) => {
+            // Las oficiales generadas en vivo no guardan el PDF (disco): se arma desde el JPG.
+            let pdf = b.pdf;
+            if (!pdf) { try { pdf = pdfDeJpeg(b.imagen); } catch { pdf = null; } }
+            return [
+                { filename: `boleta_oficial_${n3(b.numero)}.jpg`, content: b.imagen, contentType: 'image/jpeg' },
+                ...(pdf ? [{ filename: `boleta_oficial_${n3(b.numero)}.pdf`, content: pdf, contentType: 'application/pdf' }] : []),
+            ];
+        });
+        if (adjuntos.length === 0) throw new Error('Sin boletas para adjuntar');
+        const enviarFn = tipo === 'nuevas' ? enviarCorreoBoletasNuevas : enviarCorreoBoletaOficial;
+        const info = await enviarFn({
             destinatario: destino, esPrueba: prueba, tipo, adjuntos,
             valores: valoresCampos({ ...c, tokens: {} }, tipo === 'oficial' ? 'correo' : tipo),
             linkOk: `${BACKEND()}/api/rifa/oficial/correo/${token}?r=ok`,
@@ -360,8 +478,8 @@ async function pruebaValidada(tipo, canal) {
     if (!flow) return false;
     let desde = flow.actualizado_en;
     let respuestas = ['ok', 'error', 'duda', 'entendido'];
-    if (tipo === 'oficial') {
-        // El normal necesita también el flow de confirmación, y la prueba debe haber
+    if (tipo === 'oficial' || tipo === 'nuevas') {
+        // El normal (y el de boletas nuevas) necesita también el flow de confirmación, y la prueba debe haber
         // llegado hasta él (respuesta ok/error, que solo existen en ese flow).
         const confirmar = await config('flow_ns_oficial_confirmar');
         if (!confirmar) return false;
@@ -597,14 +715,72 @@ async function clavesOcupadas() {
 }
 
 // Mismas reglas para la propuesta automática y para crear el lote.
-function problemasLote(c, tipo, canales, ocupadas) {
+// En 'nuevas', c es la vista paraTipo() y dup el resultado de verificarDuplicados().
+function problemasLote(c, tipo, canales, ocupadas, dup) {
     const p = problemasCliente(c, tipo, canales);
     if (ocupadas.has(c.clave)) p.push('ya está en otro lote activo');
+    if (tipo === 'nuevas') {
+        // Las nuevas son, por definición, las que no han salido por ningún canal: aquí
+        // sí entra quien ya recibió otras boletas. Se agrega la triple verificación.
+        if (dup) p.push(...dupDe(c, dup).problemas);
+        return p;
+    }
     // Quien ya recibió sus boletas por cualquier canal no entra en otro lote
     // (evita, por ejemplo, un segundo correo a quien solo tiene correo).
     if (!c.wa_pendiente) p.push('ya se le envió por WhatsApp');
     else if (!c.correo_pendiente) p.push('ya se le envió por correo');
     return p;
+}
+
+// Corte horario de las boletas de un cliente (el más reciente; null = sin corte).
+const corteCliente = (c) => (c.info_nuevas || []).map((i) => i.corte).filter(Boolean).sort().slice(-1)[0] || null;
+
+// Propuesta EN VIVO de boletas nuevas, agrupada por corte horario (rifa_boletas.corte).
+// Solo entran las boletas de cortes ya cerrados; nada se envía sin un lote aprobado.
+async function propuestaNuevas({ cantidad, ocupadas }) {
+    const ahora = new Date();
+    const vistas = (await clientes()).map((c) => paraTipo(c, 'nuevas', { ahora })).filter((c) => (c.nuevas || []).length);
+    const dup = await verificarDuplicados(vistas.flatMap((c) => c.numeros));
+    const excluidos = {};
+    const aptos = [];
+    let enCorteAbierto = 0;
+    for (const c of vistas) {
+        enCorteAbierto += c.en_corte_abierto;
+        const p = problemasLote(c, 'nuevas', CANALES_LOTE, ocupadas, dup);
+        if (p.length) {
+            for (const m of p) { const k = m.replace(/:.*$/, ''); excluidos[k] = (excluidos[k] || 0) + 1; }
+            continue;
+        }
+        aptos.push(c);
+    }
+    aptos.sort((a, b) => String(corteCliente(a) || '').localeCompare(String(corteCliente(b) || '')) || a.numeros[0] - b.numeros[0]);
+    const elegidos = aptos.slice(0, cantidad).map((c) => {
+        const cc = canalesCliente(c);
+        const d = dupDe(c, dup);
+        const avisos = [...d.avisos];
+        for (const i of c.info_nuevas) if (i.pago_pendiente) avisos.push(`boleta ${n3(i.numero)}: factura ${i.sede} ${i.factura} sin pagar en Alegra (saldo ${pesos(i.pago_pendiente)})`);
+        return {
+            clave: c.clave, nombre: c.nombre, sedes: c.sedes, facturas: c.facturas, numeros: c.numeros, corte: corteCliente(c),
+            cliente_repetido: c.ya_recibidas.length > 0, ya_recibidas: c.ya_recibidas,
+            celular: (c.celulares || [])[0] || null, correo: (c.correos || [])[0] || null,
+            canales_cliente: cc, aviso_canal: avisoCanal(cc), avisos,
+        };
+    });
+    const cortes = new Map();
+    for (const c of elegidos) {
+        const k = c.corte ? new Date(c.corte).toISOString() : 'sin corte';
+        const g = cortes.get(k) || { corte: c.corte ? k : null, clientes: 0, boletas: 0 };
+        g.clientes += 1; g.boletas += c.numeros.length;
+        cortes.set(k, g);
+    }
+    return {
+        success: true, tipo: 'nuevas', canales: CANALES_LOTE, ahora: ahora.toISOString(), en_horario: enHorarioOficina(),
+        disponibles: aptos.length, clientes: elegidos, cortes: [...cortes.values()], excluidos,
+        boletas_en_corte_abierto: enCorteAbierto,
+        solo_whatsapp: elegidos.filter((c) => c.canales_cliente.length === 1 && c.canales_cliente[0] === 'whatsapp').length,
+        solo_correo: elegidos.filter((c) => c.canales_cliente.length === 1 && c.canales_cliente[0] === 'correo').length,
+        repetidos: elegidos.filter((c) => c.cliente_repetido).length,
+    };
 }
 
 // Rutas de operación del envío oficial. Se montan dos veces: para el operador
@@ -658,24 +834,27 @@ function montarOperacion(r, { esPanel }) {
         const { rows: [ret] } = await pool.query('SELECT COUNT(*)::int AS boletas FROM rifa_oficial_retenidas');
         const pruebasOk = {};
         for (const tipo of TIPOS) for (const canal of CANALES) pruebasOk[`${tipo}_${canal}`] = await pruebaValidada(tipo, canal);
+        const faltanOficial = await contarSinOficial().catch(() => null);
         return res.json({
             success: true,
             interruptor: (await config('oficial_envio'))?.valor || 'pausado',
             flow_ns_oficial: (await config('flow_ns_oficial'))?.valor || null,
             flow_ns_oficial_ajuste: (await config('flow_ns_oficial_ajuste'))?.valor || null,
+            flow_ns_oficial_nuevas: (await config('flow_ns_oficial_nuevas'))?.valor || null,
             flow_ns_oficial_confirmar: (await config('flow_ns_oficial_confirmar'))?.valor || null,
             flow_ns_oficial_recordatorio: (await config('flow_ns_oficial_recordatorio'))?.valor || null,
             carga, whatsapp: wa, correo: co, respuestas: resp, por_sede: porSede, lotes, pruebas, pruebas_ok: pruebasOk,
             por_atender: aten.por_atender, respuestas_problema: aten.total, retenidas: ret.boletas,
+            faltan_oficial: faltanOficial, en_horario: enHorarioOficina(),
         });
     }));
 
-    // POST /config — body: { flow_ns_oficial?, flow_ns_oficial_ajuste?, flow_ns_oficial_confirmar?, interruptor?: 'activo'|'pausado', codigo_2fa? }
+    // POST /config — body: { flow_ns_oficial?, flow_ns_oficial_ajuste?, flow_ns_oficial_nuevas?, flow_ns_oficial_confirmar?, interruptor?: 'activo'|'pausado', codigo_2fa? }
     // Pausar lo puede hacer cualquier cuenta; activar o cambiar flows exige ADMIN + 2FA.
     const soloPausa = (b) => Object.keys(b || {}).filter((k) => k !== 'codigo_2fa').every((k) => k === 'interruptor') && b?.interruptor === 'pausado';
     r.post('/config', (req, res, next) => (soloPausa(req.body) ? next() : admin2fa(req, res, next)), capturar(async (req, res) => {
         const b = req.body || {};
-        for (const k of ['flow_ns_oficial', 'flow_ns_oficial_ajuste', 'flow_ns_oficial_confirmar', 'flow_ns_oficial_recordatorio']) {
+        for (const k of ['flow_ns_oficial', 'flow_ns_oficial_ajuste', 'flow_ns_oficial_nuevas', 'flow_ns_oficial_confirmar', 'flow_ns_oficial_recordatorio']) {
             if (b[k] === undefined) continue;
             if (!/^content[0-9_]+$/.test(String(b[k]))) return res.status(400).json({ success: false, error: `${k} inválido` });
             await guardarConfig(k, String(b[k]));
@@ -692,24 +871,31 @@ function montarOperacion(r, { esPanel }) {
     // GET /clientes?tipo=oficial — lista con el resultado del filtro 1 (para armar lotes)
     r.get('/clientes', capturar(async (req, res) => {
         const tipo = TIPOS.has(req.query.tipo) ? req.query.tipo : 'oficial';
-        const canales = ['whatsapp', 'correo'];
-        const lista = (await clientes()).map((c) => ({
-            clave: c.clave, nombre: c.nombre, celulares: c.celulares, correos: c.correos, numeros: c.numeros, anuladas: c.anuladas,
-            facturas: c.facturas, sedes: c.sedes, wa_pendiente: c.wa_pendiente, correo_pendiente: c.correo_pendiente,
-            cancelado: c.cancelado, retenidas: c.retenidas, problemas: problemasCliente(c, tipo, canales),
-        }));
+        const canales = CANALES_LOTE;
+        const lista = (await clientes()).map((c0) => {
+            const c = paraTipo(c0, tipo);
+            return {
+                clave: c.clave, nombre: c.nombre, celulares: c.celulares, correos: c.correos, numeros: c.numeros, anuladas: c.anuladas,
+                facturas: c.facturas, sedes: c.sedes, wa_pendiente: c.wa_pendiente, correo_pendiente: c.correo_pendiente,
+                cancelado: c.cancelado, retenidas: c.retenidas, problemas: problemasCliente(c, tipo, canales),
+                canales_cliente: canalesCliente(c), ...(tipo === 'nuevas' ? { ya_recibidas: c.ya_recibidas, en_corte_abierto: c.en_corte_abierto } : {}),
+            };
+        });
         return res.json({ success: true, tipo, clientes: lista });
     }));
 
     // GET /propuesta?tipo=oficial&cantidad=50&canales=whatsapp,correo
     // Los siguientes clientes que pueden ir en un lote (en orden de boleta), y
     // cuántos quedaron fuera por cada motivo.
+    // Los lotes siempre van por WhatsApp + correo: el parámetro canales ya no cambia nada.
+    // Cada cliente trae canales_cliente / aviso_canal (si solo puede recibir por uno).
+    // tipo=nuevas: propuesta EN VIVO agrupada por corte horario (ver más abajo).
     r.get('/propuesta', capturar(async (req, res) => {
         const tipo = TIPOS.has(req.query.tipo) ? req.query.tipo : 'oficial';
-        const canales = String(req.query.canales || 'whatsapp,correo').split(',').filter((x) => CANALES.has(x));
-        if (!canales.length) return res.status(400).json({ success: false, error: 'canales inválidos' });
+        const canales = CANALES_LOTE;
         const cantidad = Math.min(Math.max(Number(req.query.cantidad) || 50, 1), 60);
         const ocupadas = await clavesOcupadas();
+        if (tipo === 'nuevas') return res.json(await propuestaNuevas({ cantidad, ocupadas }));
         const excluidos = {};
         const aptos = [];
         for (const c of await clientes()) {
@@ -721,8 +907,13 @@ function montarOperacion(r, { esPanel }) {
         const elegidos = aptos.slice(0, cantidad).map((c) => ({
             clave: c.clave, nombre: c.nombre, sedes: c.sedes, facturas: c.facturas, numeros: c.numeros, anuladas: c.anuladas,
             celular: (c.celulares || [])[0] || null, correo: (c.correos || [])[0] || null,
+            canales_cliente: canalesCliente(c), aviso_canal: avisoCanal(canalesCliente(c)),
         }));
-        return res.json({ success: true, tipo, canales, disponibles: aptos.length, clientes: elegidos, excluidos });
+        return res.json({
+            success: true, tipo, canales, disponibles: aptos.length, clientes: elegidos, excluidos,
+            solo_whatsapp: elegidos.filter((c) => c.canales_cliente.length === 1 && c.canales_cliente[0] === 'whatsapp').length,
+            solo_correo: elegidos.filter((c) => c.canales_cliente.length === 1 && c.canales_cliente[0] === 'correo').length,
+        });
     }));
 
     // POST /prueba — body: { tipo, clave, canal: 'whatsapp'|'correo', correo_prueba? }
@@ -731,8 +922,12 @@ function montarOperacion(r, { esPanel }) {
     r.post('/prueba', admin, capturar(async (req, res) => {
         const { tipo = 'oficial', clave, canal = 'whatsapp', correo_prueba: correoPrueba } = req.body || {};
         if (!TIPOS.has(tipo) || !CANALES.has(canal)) return res.status(400).json({ success: false, error: 'tipo o canal inválido' });
-        const [c] = await clientes([String(clave || '')]);
-        if (!c) return res.status(404).json({ success: false, error: 'Cliente no encontrado' });
+        const [c0] = await clientes([String(clave || '')]);
+        if (!c0) return res.status(404).json({ success: false, error: 'Cliente no encontrado' });
+        // Prueba de 'nuevas': con las boletas nuevas del cliente; si no tiene, con las suyas
+        // (solo es para ver el mensaje en el número/correo de control; no marca nada).
+        let c = paraTipo(c0, tipo);
+        if (tipo === 'nuevas' && !c.numeros.length) c = { ...c, numeros: c0.numeros };
         const cc = await conTokens(c);
         const r2 = canal === 'whatsapp'
             ? await enviarWhatsApp(cc, { tipo, prueba: true, actor: req.actor })
@@ -744,22 +939,32 @@ function montarOperacion(r, { esPanel }) {
     // Crea un lote aprobado con una lista cerrada de clientes. Rechaza el lote entero
     // si algún cliente no pasa el filtro 1 o ya está en otro lote activo.
     // En el panel, aprobar (dry_run=false) exige ADMIN + 2FA y escribir el número de clientes.
+    // Regla del concurso: canales debe ser exactamente ['whatsapp', 'correo'] (si no se
+    // envía, se asume ese). Cualquier otra combinación se rechaza (400).
+    // tipo 'nuevas': el lote fija sus boletas (las nuevas de cortes cerrados al aprobarlo).
     r.post('/lotes', (req, res, next) => (req.body?.dry_run === false ? admin2fa(req, res, next) : next()), capturar(async (req, res) => {
-        const { tipo = 'oficial', claves = [], canales = ['whatsapp'], dry_run: dryRun = true } = req.body || {};
-        if (!TIPOS.has(tipo) || !Array.isArray(claves) || !claves.length || claves.length > 60
-            || !Array.isArray(canales) || !canales.length || !canales.every((x) => CANALES.has(x))) {
-            return res.status(400).json({ success: false, error: 'Lote inválido (tipo, 1 a 60 claves, canales whatsapp/correo)' });
+        const { tipo = 'oficial', claves = [], canales = CANALES_LOTE, dry_run: dryRun = true } = req.body || {};
+        if (!TIPOS.has(tipo) || !Array.isArray(claves) || !claves.length || claves.length > 60) {
+            return res.status(400).json({ success: false, error: 'Lote inválido (tipo y de 1 a 60 claves)' });
+        }
+        if (!canalesCompletos(canales)) {
+            return res.status(400).json({ success: false, error: 'Los lotes del sorteo van siempre por WhatsApp y correo (canales: whatsapp y correo).' });
         }
         const unicas = [...new Set(claves.map(String))];
         if (esPanel && dryRun === false && String(req.body?.confirmacion || '').trim() !== String(unicas.length)) {
             return res.status(400).json({ success: false, error: `Para aprobar escribe el número de clientes del lote (${unicas.length}).` });
         }
-        const lista = await clientes(unicas);
+        const lista = (await clientes(unicas)).map((c) => paraTipo(c, tipo));
         const ocupadas = await clavesOcupadas();
+        const dup = tipo === 'nuevas' ? await verificarDuplicados(lista.flatMap((c) => c.numeros)) : null;
         const revision = unicas.map((k) => {
             const c = lista.find((x) => x.clave === k);
             if (!c) return { clave: k, problemas: ['no existe o no tiene boletas oficiales cargadas'] };
-            return { clave: k, nombre: c.nombre, numeros: c.numeros, anuladas: c.anuladas, problemas: problemasLote(c, tipo, canales, ocupadas) };
+            const cc = canalesCliente(c);
+            return {
+                clave: k, nombre: c.nombre, numeros: c.numeros, anuladas: c.anuladas, problemas: problemasLote(c, tipo, canales, ocupadas, dup),
+                canales_cliente: cc, aviso_canal: avisoCanal(cc), ...(dup ? { avisos: dupDe(c, dup).avisos, ya_recibidas: c.ya_recibidas } : {}),
+            };
         });
         const conProblemas = revision.filter((x) => x.problemas.length);
         if (conProblemas.length || dryRun) {
@@ -767,9 +972,10 @@ function montarOperacion(r, { esPanel }) {
                 success: !conProblemas.length, dry_run: !!dryRun, clientes: unicas.length, encontrados: lista.length, revision,
             });
         }
+        const numerosLote = tipo === 'nuevas' ? revision.flatMap((x) => x.numeros).sort((a, b) => a - b) : null;
         const { rows: [lote] } = await pool.query(
-            `INSERT INTO rifa_oficial_lotes (tipo, claves, canales, aprobado_por) VALUES ($1, $2, $3, $4) RETURNING id`,
-            [tipo, unicas, canales, req.actor]
+            `INSERT INTO rifa_oficial_lotes (tipo, claves, canales, aprobado_por, numeros) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+            [tipo, unicas, CANALES_LOTE, req.actor, numerosLote]
         );
         return res.json({ success: true, lote_id: lote.id, clientes: unicas.length, revision });
     }));
@@ -783,7 +989,9 @@ function montarOperacion(r, { esPanel }) {
                     atendido_en, atendido_por, atendido_nota
              FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba ORDER BY id`, [lote.id]
         );
-        const datos = await clientes(lote.claves);
+        // Lote 'nuevas': solo las boletas que el lote fijó al aprobarse (enviadas o no).
+        const permitidas = lote.numeros ? new Set(lote.numeros) : null;
+        const datos = (await clientes(lote.claves)).map((c) => (permitidas ? { ...c, numeros: c.numeros.filter((n) => permitidas.has(n)), anuladas: [] } : c));
         const { rows: huellas } = await pool.query(
             'SELECT numero, sha256 FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[])',
             [datos.flatMap((c) => [...c.numeros, ...c.anuladas])]
@@ -831,6 +1039,10 @@ function montarOperacion(r, { esPanel }) {
             const { rows: [lote] } = await pool.query('SELECT * FROM rifa_oficial_lotes WHERE id = $1', [Number(req.params.id)]);
             if (!lote) return { error: 'Lote no existe', status: 404 };
             if (!['aprobado', 'enviando'].includes(lote.estado)) return { error: `Lote ${lote.estado}${lote.motivo ? `: ${lote.motivo}` : ''}`, status: 409 };
+            if (lote.tipo === 'nuevas' && !enHorarioOficina()) {
+                return { error: 'Las boletas nuevas solo salen entre 8:00 a. m. y 7:00 p. m. (hora de Colombia).', status: 409 };
+            }
+            const permitidas = lote.numeros ? new Set(lote.numeros) : null;
             for (const canal of lote.canales) {
                 if (!(await pruebaValidada(lote.tipo, canal))) {
                     return { error: `Falta la prueba de ${canal} (${lote.tipo}) con respuesta registrada en el número/correo de control.`, status: 409 };
@@ -845,8 +1057,11 @@ function montarOperacion(r, { esPanel }) {
                 // Si alguien detuvo el lote mientras se enviaba esta tanda, no seguir.
                 const { rows: [vivo] } = await pool.query('SELECT estado FROM rifa_oficial_lotes WHERE id = $1', [lote.id]);
                 if (!['aprobado', 'enviando'].includes(vivo.estado)) break;
-                const [c0] = await clientes([k]);
+                const [cBase] = await clientes([k]);
+                const c0 = paraTipo(cBase, lote.tipo, { permitidas });
                 const problemas = c0 ? problemasCliente(c0, lote.tipo, lote.canales) : ['ya no existe'];
+                // 'nuevas': la triple verificación de duplicados se repite justo antes de enviar.
+                if (c0 && lote.tipo === 'nuevas') problemas.push(...dupDe(c0, await verificarDuplicados(c0.numeros)).problemas);
                 if (problemas.length) {
                     await pool.query(
                         `INSERT INTO rifa_oficial_envios (lote_id, clave, tipo, canal, destino, numeros, estado, detalle, actor)
@@ -894,6 +1109,23 @@ function montarOperacion(r, { esPanel }) {
         if (r2.ocupado) return res.status(409).json({ success: false, error: 'Ya hay un envío oficial en curso.' });
         if (r2.valor.error) return res.status(r2.valor.status).json({ success: false, error: r2.valor.error });
         return res.json({ success: true, ...r2.valor });
+    }));
+
+    // POST /oficiales/completar — body: { dry_run = true, limite (máx. 50), numeros? }
+    // Genera la boleta oficial de las boletas vigentes que aún no la tienen (las que
+    // fallaron al crearse o las anteriores a la generación automática). Idempotente:
+    // nunca reemplaza una oficial existente. No envía nada.
+    r.post('/oficiales/completar', admin, capturar(async (req, res) => {
+        const { dry_run: dryRun = true, limite, numeros } = req.body || {};
+        if (numeros !== undefined && (!Array.isArray(numeros) || !numeros.every((n) => Number.isInteger(Number(n)) && Number(n) > 0))) {
+            return res.status(400).json({ success: false, error: 'numeros inválidos' });
+        }
+        if (dryRun !== false) {
+            const lista = await boletasSinOficial({ numeros: numeros ? numeros.map(Number) : null, limite: 200 });
+            return res.json({ success: true, dry_run: true, faltan: await contarSinOficial(), muestra: lista.map((b) => ({ numero: b.numero, sede: b.sede, factura: b.factura, nombre: b.nombre })) });
+        }
+        const r3 = await completarOficialesFaltantes({ numeros, limite, actor: req.actor });
+        return res.json({ success: !r3.fallidas.length && !r3.detenido, dry_run: false, ...r3 });
     }));
 
     // GET /boletas/:numero/imagen — imagen oficial (para revisar en el panel)

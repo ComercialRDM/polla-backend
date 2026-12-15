@@ -41,6 +41,13 @@ const ALERTAS = {
         ventanaMs: 5 * 60 * 1000,
         descripcionBase: 'Secreto inválido en la integración o el webhook del sorteo — posible ataque',
     },
+    RIFA_OFICIAL_GENERACION: {
+        nivel: 3,
+        componente: 'Sorteo / Boletas oficiales',
+        umbral: 1,
+        ventanaMs: 30 * 60 * 1000,
+        descripcionBase: 'No se pudo generar una boleta oficial automáticamente (queda para reintento)',
+    },
     AUTH_FUERZA_BRUTA: {
         nivel: 5,
         componente: 'Seguridad / Auth',

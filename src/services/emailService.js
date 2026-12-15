@@ -504,6 +504,39 @@ async function enviarCorreoBoletaOficial({ destinatario, tipo, valores, adjuntos
     });
 }
 
+// Boletas NUEVAS (emitidas en vivo después de la reemisión): solo las boletas nuevas del
+// cliente van adjuntas (imagen y PDF). Mismo texto que la plantilla de WhatsApp
+// sorteo_boletas_nuevas_util. `valores`: rifa_nombre, rifa_cantidad, rifa_boletas.
+async function enviarCorreoBoletasNuevas({ destinatario, valores, adjuntos, linkOk, linkError, esPrueba }) {
+    const transporter = crearTransporter();
+    const esc = (t) => String(t || '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+    const n = Number(valores.rifa_cantidad) || 1;
+    const cuantas = n === 1 ? '1 boleta nueva' : `${n} boletas nuevas`;
+    const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #18181b;">
+        ${esPrueba ? '<p style="background:#fef3c7;padding:8px 12px;border-radius:8px;font-size:12px;">🧪 PRUEBA — así le llegará el correo al cliente.</p>' : ''}
+        <h1 style="color: #b8860b; margin-bottom: 4px;">🎟️ ${n === 1 ? 'Tienes una nueva boleta' : 'Tienes nuevas boletas'} para el sorteo del iPhone 18 Pro</h1>
+        <p>Hola, <strong>${esc(valores.rifa_nombre)}</strong>.</p>
+        <p>Registramos tu compra en La Retoucherie de Manuela y ya tienes <strong>${cuantas}</strong> para el sorteo del iPhone 18 Pro: <strong>N.º ${esc(valores.rifa_boletas)}</strong>.</p>
+        <p>📅 El sorteo es el <strong>viernes 29 de enero de 2027 a las 3:00 p. m.</strong>, autorizado por Edusuerte (Resolución 103).</p>
+        <p>${n === 1 ? 'Tu boleta va adjunta' : 'Tus boletas van adjuntas'} (imagen y PDF). Revisa que tus datos (nombre, cédula, factura y correo) estén correctos:</p>
+        <p style="text-align: center; margin: 20px 0;">
+            <a href="${linkOk}" style="background:#22c55e;color:#fff;font-weight:bold;padding:12px 22px;border-radius:999px;text-decoration:none;margin:4px;display:inline-block;">✅ Mis datos están bien</a>
+            <a href="${linkError}" style="background:#ef4444;color:#fff;font-weight:bold;padding:12px 22px;border-radius:999px;text-decoration:none;margin:4px;display:inline-block;">❌ Hay un error</a>
+        </p>
+        <p style="font-size: 12px; color: #71717a;">Si tienes dudas, escríbenos por WhatsApp al 323 383 3253.<br>La Retoucherie de Manuela · www.ganaconretoucherie.com<br>
+           Si no quieres recibir más correos sobre el sorteo, responde a este correo con la palabra SALIR.</p>
+    </div>`;
+    return transporter.sendMail({
+        from: process.env.MAIL_FROM,
+        to: destinatario,
+        ...(esPrueba ? {} : { bcc: BCC_COMERCIAL }),
+        subject: `${esPrueba ? '[PRUEBA] ' : ''}🎟️ ${n === 1 ? 'Tienes una nueva boleta' : 'Tienes nuevas boletas'} para el sorteo del iPhone 18 Pro`,
+        html,
+        attachments: adjuntos,
+    });
+}
+
 // Recordatorio (una sola vez) para quien recibió sus boletas oficiales por correo y
 // todavía no confirmó sus datos. No reenvía adjuntos: solo los botones de confirmación.
 async function enviarCorreoRecordatorioOficial({ destinatario, nombre, boletas, linkOk, linkError, esPrueba }) {
@@ -535,4 +568,4 @@ async function enviarCorreoRecordatorioOficial({ destinatario, nombre, boletas, 
     });
 }
 
-module.exports = { enviarCorreoBoletaOficial, enviarCorreoRecordatorioOficial, enviarCorreoBoletasRifa, diagnosticarCorreo, enviarCorreoRecuperacionAcceso, enviarCorreoBono, enviarCorreoNotificacionVoto, enviarCorreoRecompra, enviarCorreoResultadoPartido, enviarCorreoBackup, enviarCorreoResetPassword, enviarCorreoBonoColWinner, enviarCorreoResetLocalPassword, enviarCorreoChecklist, enviarCorreoOTP };
+module.exports = { enviarCorreoBoletaOficial, enviarCorreoBoletasNuevas, enviarCorreoRecordatorioOficial, enviarCorreoBoletasRifa, diagnosticarCorreo, enviarCorreoRecuperacionAcceso, enviarCorreoBono, enviarCorreoNotificacionVoto, enviarCorreoRecompra, enviarCorreoResultadoPartido, enviarCorreoBackup, enviarCorreoResetPassword, enviarCorreoBonoColWinner, enviarCorreoResetLocalPassword, enviarCorreoChecklist, enviarCorreoOTP };

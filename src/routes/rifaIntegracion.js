@@ -4,6 +4,7 @@ const rateLimit = require('express-rate-limit');
 const pool = require('../db');
 const { generarBoleta } = require('../services/rifaBoletaImagen');
 const { corteDe } = require('../services/rifaCortes');
+const { completarOficialesFaltantes } = require('../services/rifaOficialImagen');
 const { registrarEvento: registrarAlerta } = require('../services/alertaService');
 const { obtenerIp } = require('../utils/request');
 
@@ -30,6 +31,10 @@ const { obtenerIp } = require('../utils/request');
 // - Si Alegra trae un celular para una boleta que aún no se ha enviado y que no
 //   lo tenía (o era otro), se actualiza, se regenera la imagen y vuelve a revisión.
 // - Idempotente: reenviar la misma factura no duplica boletas.
+// - Cada boleta nueva recibe de una vez su boleta OFICIAL (rifa_boletas_oficiales,
+//   pendiente de envío), DESPUÉS de confirmar la creación: si la generación falla, la
+//   boleta queda creada igual y su oficial queda para reintento
+//   (POST /api/rifa/oficial/operador/oficiales/completar o el panel).
 
 const DESDE = '2026-10-01';
 const HASTA = '2026-12-20';
@@ -276,7 +281,6 @@ router.post('/facturas', async (req, res) => {
             resumen.anuladas += n;
         }
         await client.query('COMMIT');
-        return res.json({ success: true, ...resumen });
     } catch (err) {
         await client.query('ROLLBACK');
         console.error('[rifa-integracion] facturas:', err);
@@ -284,6 +288,26 @@ router.post('/facturas', async (req, res) => {
     } finally {
         client.release();
     }
+    // Boletas oficiales de las nuevas (fuera de la transacción: un fallo aquí no
+    // deshace la boleta; queda como faltante para reintento).
+    if (resumen.nuevas.length) {
+        resumen.oficiales = { generadas: 0, fallidas: [] };
+        try {
+            for (let i = 0; i < resumen.nuevas.length; i += 50) {
+                const r = await completarOficialesFaltantes({ numeros: resumen.nuevas.slice(i, i + 50), actor: 'integracion_alegra' });
+                resumen.oficiales.generadas += r.generadas.length;
+                resumen.oficiales.fallidas.push(...r.fallidas.map((f) => f.numero));
+                if (r.detenido) { resumen.oficiales.detenido = r.detenido; break; }
+            }
+        } catch (err) {
+            console.error('[rifa-integracion] boletas oficiales:', err.message);
+            resumen.oficiales.error = String(err.message).slice(0, 200);
+        }
+        if (resumen.oficiales.fallidas.length || resumen.oficiales.error || resumen.oficiales.detenido) {
+            resumen.alertas.push(`Boletas oficiales sin generar (quedan para reintento): ${resumen.oficiales.fallidas.join(', ') || resumen.oficiales.error || resumen.oficiales.detenido}`);
+        }
+    }
+    return res.json({ success: true, ...resumen });
 });
 
 module.exports = router;
