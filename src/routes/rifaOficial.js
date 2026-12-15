@@ -21,7 +21,8 @@ const { interno: { resolverSubscriber, suscripcionCancelada, nombreSaludo, verif
 //  - Cada envío a clientes pertenece a un LOTE aprobado (lista cerrada de clientes).
 //  - Antes del primer lote de cada tipo debe existir una PRUEBA de ese tipo en el
 //    número de control con respuesta registrada (el botón llegó y funcionó).
-//  - El lote se DETIENE solo si los fallos superan el 5 % (mínimo 2) o si un
+//  - El lote se DETIENE solo si los fallos llegan al 2 % de sus clientes (mínimo 1;
+//    RIFA_OFICIAL_MAX_FALLOS_PCT) o si un
 //    cliente reporta "Hay un error".
 //  - Quien canceló la suscripción en ManyChat (rifa_cancelados) no recibe nada.
 //  - Las imágenes oficiales vienen pregeneradas y con su sha256 (carga verificada).
@@ -124,6 +125,10 @@ const TIPOS = new Set(['oficial', 'ajuste']);
 const CANALES = new Set(['whatsapp', 'correo']);
 const MAX_POR_LLAMADA = 10;
 const PAUSA_ENTRE_CLIENTES = Number(process.env.RIFA_PAUSA_ENTRE_CLIENTES_MS || 1500);
+// Parada automática: el lote/tanda se detiene al llegar a este % de fallos sobre sus clientes
+// (decisión del usuario 15-dic: 2 %; en un lote de 50 = 1 fallo).
+const MAX_FALLOS_PCT = Number(process.env.RIFA_OFICIAL_MAX_FALLOS_PCT || 2);
+const limiteFallos = (n) => Math.max(1, Math.ceil((n * MAX_FALLOS_PCT) / 100));
 
 const CAMPOS = [
     { name: 'rifa_nombre', description: 'Sorteo iPhone: nombre del cliente' },
@@ -860,15 +865,20 @@ function montarOperacion(r, { esPanel }) {
                     canalesCliente.push(await enviarCorreo(c, { tipo: lote.tipo, prueba: false, actor: req.actor, loteId: lote.id }));
                 }
                 resultados.push({ clave: k, nombre: c.nombre, numeros: c.numeros, canales: canalesCliente });
+                // Si ya se llegó al límite de fallos, no seguir con el resto de la tanda.
+                const { rows: [f] } = await pool.query(
+                    `SELECT COUNT(*) FILTER (WHERE estado = 'fallido')::int AS n FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba`, [lote.id]
+                );
+                if (f.n >= limiteFallos(lote.claves.length)) break;
                 await new Promise((ok) => setTimeout(ok, PAUSA_ENTRE_CLIENTES));
             }
             const { rows: hechos2 } = await pool.query('SELECT DISTINCT clave FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba', [lote.id]);
             const hechosAhora = new Set(hechos2.map((h) => h.clave));
-            // Parada automática: fallos > 5 % del lote (mínimo 2).
+            // Parada automática: fallos ≥ MAX_FALLOS_PCT % de los clientes del lote (mínimo 1).
             const { rows: [st] } = await pool.query(
                 `SELECT COUNT(*) FILTER (WHERE estado = 'fallido')::int AS fallidos FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba`, [lote.id]
             );
-            const limite = Math.max(2, Math.ceil(lote.claves.length * 0.05));
+            const limite = limiteFallos(lote.claves.length);
             const { rows: [actual] } = await pool.query('SELECT estado FROM rifa_oficial_lotes WHERE id = $1', [lote.id]);
             let estado = actual.estado;
             if (st.fallidos >= limite && estado !== 'detenido') {
@@ -1082,13 +1092,17 @@ function montarOperacion(r, { esPanel }) {
                 }
                 const r3 = await enviarRecordatorio(x, t.caso, { prueba: false, actor: req.actor, tandaId: t.id });
                 resultados.push({ clave: k, nombre: x.nombre, ...r3 });
+                const { rows: [f] } = await pool.query(
+                    `SELECT COUNT(*) FILTER (WHERE estado = 'fallido')::int AS n FROM rifa_oficial_recordatorios WHERE tanda_id = $1`, [t.id]
+                );
+                if (f.n >= limiteFallos(t.claves.length)) break;
                 await new Promise((ok) => setTimeout(ok, PAUSA_ENTRE_CLIENTES));
             }
             const { rows: [st] } = await pool.query(
                 `SELECT COUNT(*) FILTER (WHERE estado = 'fallido')::int AS fallidos, COUNT(DISTINCT clave)::int AS hechos
                    FROM rifa_oficial_recordatorios WHERE tanda_id = $1`, [t.id]
             );
-            const limite = Math.max(2, Math.ceil(t.claves.length * 0.05));
+            const limite = limiteFallos(t.claves.length);
             const { rows: [actual] } = await pool.query('SELECT estado FROM rifa_oficial_tandas_rec WHERE id = $1', [t.id]);
             let estadoTanda = actual.estado;
             if (st.fallidos >= limite && estadoTanda !== 'detenida') {
