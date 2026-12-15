@@ -595,8 +595,10 @@ async function clavesOcupadas() {
 function problemasLote(c, tipo, canales, ocupadas) {
     const p = problemasCliente(c, tipo, canales);
     if (ocupadas.has(c.clave)) p.push('ya está en otro lote activo');
-    if (canales.includes('whatsapp') && !c.wa_pendiente) p.push('ya se le envió por WhatsApp');
-    if (canales.includes('correo') && !c.correo_pendiente && !canales.includes('whatsapp')) p.push('ya se le envió por correo');
+    // Quien ya recibió sus boletas por cualquier canal no entra en otro lote
+    // (evita, por ejemplo, un segundo correo a quien solo tiene correo).
+    if (!c.wa_pendiente) p.push('ya se le envió por WhatsApp');
+    else if (!c.correo_pendiente) p.push('ya se le envió por correo');
     return p;
 }
 
