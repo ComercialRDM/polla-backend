@@ -165,9 +165,16 @@ function valoresCampos(c, tipo) {
     if (tipo === 'oficial') v.rifa_boleta_url = urlImagen(c.tokens[c.numeros[0]]);
     if (tipo === 'ajuste') {
         const aj = [...(c.ajuste || [])].sort((a, b) => a.numero - b.numero);
-        v.rifa_ajuste_factura = unir(aj.map((a) => String(a.factura)));
-        v.rifa_ajuste_total = unir(aj.map((a) => pesos(a.total)));
-        v.rifa_ajuste_corresponden = unir(aj.map((a) => `${a.corresponden} boleta${Number(a.corresponden) === 1 ? '' : 's'}`));
+        // Una línea por factura (dos anuladas de la misma factura no la repiten).
+        const fac = [...new Map(aj.map((a) => [String(a.factura), a])).values()];
+        const boletasTxt = (n) => `${n} boleta${Number(n) === 1 ? '' : 's'}`;
+        const resp = fac.length > 1 ? ', respectivamente' : '';
+        v.rifa_ajuste_factura = unir(fac.map((a) => String(a.factura)));
+        v.rifa_ajuste_total = unir(fac.map((a) => pesos(a.total))) + resp;
+        const cs = fac.map((a) => Number(a.corresponden));
+        v.rifa_ajuste_corresponden = fac.length > 1 && cs.every((x) => x === cs[0])
+            ? `${boletasTxt(cs[0])} por cada factura`
+            : fac.length > 1 ? `${unir(cs.map(String))} boletas, respectivamente` : boletasTxt(cs[0]);
         v.rifa_ajuste_anulada = unir(aj.map((a) => n3(a.numero)));
     }
     return v;
