@@ -844,7 +844,8 @@ async function enviarImagenes(envio, numeros, respuesta) {
         }
         // La pregunta "¿Tus datos están correctos?" sale DESPUÉS de las boletas, desde
         // un flow aparte; la pausa deja que WhatsApp entregue las imágenes primero.
-        if (envio.tipo === 'oficial' && ['ver', 'duda'].includes(respuesta)) {
+        // Va en el mensaje oficial y en el de ajuste ("Entendido" también la dispara).
+        if (['ver', 'duda', 'entendido'].includes(respuesta)) {
             const confirmar = await config('flow_ns_oficial_confirmar');
             if (!confirmar) throw new Error('Falta flow_ns_oficial_confirmar');
             await new Promise((ok) => setTimeout(ok, PAUSA_ANTES_DE_CONFIRMAR));
