@@ -246,7 +246,7 @@ async function enviarCorreo(c, { tipo, prueba, actor, loteId, destinoPrueba }) {
     try {
         if (!correoValido(destino)) throw new Error(`Correo inválido: ${destino}`);
         const { rows: imgs } = await pool.query(
-            'SELECT numero, imagen, pdf FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[]) ORDER BY numero', [[...c.numeros, ...c.anuladas]]
+            'SELECT numero, imagen, pdf FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[]) ORDER BY numero', [c.numeros] // las anuladas no se envían
         );
         const adjuntos = imgs.flatMap((b) => [
             { filename: `boleta_oficial_${n3(b.numero)}.jpg`, content: b.imagen, contentType: 'image/jpeg' },
@@ -626,7 +626,7 @@ publicRouter.post('/webhook/respuesta', verificarSecreto, async (req, res) => {
             const { rowCount } = await pool.query(
                 `UPDATE rifa_oficial_envios SET imagenes_en = NOW() WHERE id = $1
                    AND (imagenes_en IS NULL OR ($2 AND imagenes_en < NOW() - INTERVAL '2 minutes'))`, [envio.id, respuesta === 'ver']);
-            if (rowCount) numeros = [...envio.numeros, ...(envio.tipo === 'ajuste' ? (envio.anuladas || []) : [])];
+            if (rowCount) numeros = [...envio.numeros]; // solo las válidas: las anuladas no se envían
         }
         if (respuesta !== 'ver') await registrarRespuesta(envio, respuesta);
         res.json({ success: true, imagenes: numeros.length });
