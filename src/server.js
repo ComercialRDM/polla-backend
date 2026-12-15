@@ -27,7 +27,7 @@ const { adminRouter: marcasAdminRouter, publicRouter: marcasPublicRouter } = req
 const rifaRouter = require('./routes/rifa');
 const { adminRouter: rifaEnvioAdminRouter, publicRouter: rifaPublicRouter } = require('./routes/rifaEnvio');
 const rifaIntegracionRouter = require('./routes/rifaIntegracion');
-const { publicRouter: rifaOficialPublicRouter } = require('./routes/rifaOficial');
+const { publicRouter: rifaOficialPublicRouter, adminRouter: rifaOficialAdminRouter } = require('./routes/rifaOficial');
 const cuentaRouter = require('./routes/cuenta');
 const { adminRouter: rifaCorreoAdminRouter, publicRouter: rifaCorreoPublicRouter } = require('./routes/rifaCorreo');
 const { registrarEvento: registrarAlerta } = require('./services/alertaService');
@@ -107,6 +107,7 @@ app.use('/api/webhooks', webhooksLimiter, webhooksRouter);
 app.use('/api/polla', pollaLimiter, pollaRouter);
 app.use('/api/auth', authLimiter, authRouter);
 // La rifa tiene su propio limitador; se monta antes de /api/admin para no pasar por adminLimiter.
+app.use('/api/admin/rifa/oficial', rifaOficialAdminRouter);
 app.use('/api/admin/rifa/envio', rifaEnvioAdminRouter);
 app.use('/api/admin/rifa/correo', rifaCorreoAdminRouter);
 app.use('/api/admin/rifa', rifaRouter);

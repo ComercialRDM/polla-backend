@@ -1,7 +1,9 @@
 const crypto = require('crypto');
 const express = require('express');
 const rateLimit = require('express-rate-limit');
+const speakeasy = require('speakeasy');
 const pool = require('../db');
+const rifaAuth = require('../middleware/rifaAuth');
 const { BLOQUEOS, conBloqueo } = require('../utils/bloqueo');
 const { registrarEvento: registrarAlerta } = require('../services/alertaService');
 const { obtenerIp } = require('../utils/request');
@@ -79,6 +81,15 @@ pool.query(`
     );
     CREATE INDEX IF NOT EXISTS rifa_oficial_envios_sub ON rifa_oficial_envios (subscriber_id, creado_en DESC);
     CREATE INDEX IF NOT EXISTS rifa_oficial_envios_lote ON rifa_oficial_envios (lote_id);
+    ALTER TABLE rifa_oficial_envios ADD COLUMN IF NOT EXISTS atendido_en TIMESTAMPTZ;
+    ALTER TABLE rifa_oficial_envios ADD COLUMN IF NOT EXISTS atendido_por VARCHAR(80);
+    ALTER TABLE rifa_oficial_envios ADD COLUMN IF NOT EXISTS atendido_nota TEXT;
+    CREATE TABLE IF NOT EXISTS rifa_oficial_retenidas (
+        numero INTEGER PRIMARY KEY,
+        motivo TEXT NOT NULL,
+        actor VARCHAR(80),
+        creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
 `).catch((err) => console.error('[rifa-oficial] Error migrando:', err.message));
 
 const BACKEND = () => process.env.BACKEND_URL || 'https://polla-backend-cz6u.onrender.com';
@@ -86,6 +97,7 @@ const urlImagen = (token) => `${BACKEND()}/api/rifa/oficial/${token}.jpg`;
 const TIPOS = new Set(['oficial', 'ajuste']);
 const CANALES = new Set(['whatsapp', 'correo']);
 const MAX_POR_LLAMADA = 10;
+const PAUSA_ENTRE_CLIENTES = Number(process.env.RIFA_PAUSA_ENTRE_CLIENTES_MS || 1500);
 
 const CAMPOS = [
     { name: 'rifa_nombre', description: 'Sorteo iPhone: nombre del cliente' },
@@ -141,7 +153,12 @@ async function clientes(claves) {
     const { rows } = await pool.query(`SELECT * FROM (${SQL_CLIENTES}) c ${claves ? 'WHERE clave = ANY($1::text[])' : ''}`, claves ? [claves] : []);
     const { rows: canc } = await pool.query('SELECT celular FROM rifa_cancelados');
     const cancelados = new Set(canc.map((r) => cel10(r.celular)));
-    return rows.map((c) => ({ ...c, cancelado: (c.celulares || []).some((x) => cancelados.has(x)) }));
+    const { rows: ret } = await pool.query('SELECT numero, motivo FROM rifa_oficial_retenidas');
+    const retenidas = new Map(ret.map((r) => [r.numero, r.motivo]));
+    return rows.map((c) => ({
+        ...c, cancelado: (c.celulares || []).some((x) => cancelados.has(x)),
+        retenidas: [...c.numeros, ...c.anuladas].filter((n) => retenidas.has(n)).map((n) => ({ numero: n, motivo: retenidas.get(n) })),
+    }));
 }
 
 // FILTRO 1 (datos), aplicado en el servidor al crear el lote y otra vez justo antes
@@ -149,6 +166,7 @@ async function clientes(claves) {
 function problemasCliente(c, tipo, canales) {
     const p = [];
     if (c.cancelado) p.push('canceló la suscripción (no se le envía nada)');
+    for (const r of c.retenidas || []) p.push(`boleta ${n3(r.numero)} retenida: ${r.motivo}`);
     if (!c.numeros.length) p.push('sin boletas oficiales válidas');
     if (tipo === 'oficial' && c.anuladas.length) p.push('tiene boletas anuladas: va en el lote de ajuste');
     if (tipo === 'ajuste' && !c.anuladas.length) p.push('no tiene boletas anuladas: va en un lote normal');
@@ -300,153 +318,6 @@ async function verificarOperador(req, res, next) {
     return next();
 }
 
-const operador = express.Router();
-operador.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false }), verificarOperador);
-
-// GET /resumen — estado general, configuración y lotes
-operador.get('/resumen', async (req, res) => {
-    try {
-        const { rows: [carga] } = await pool.query(
-            `SELECT COUNT(*)::int AS boletas, COUNT(*) FILTER (WHERE anulada)::int AS anuladas,
-                    COUNT(*) FILTER (WHERE pdf IS NOT NULL)::int AS con_pdf FROM rifa_boletas_oficiales`
-        );
-        const { rows: wa } = await pool.query('SELECT wa_estado AS estado, COUNT(*)::int AS boletas FROM rifa_boletas_oficiales GROUP BY 1');
-        const { rows: co } = await pool.query('SELECT correo_estado AS estado, COUNT(*)::int AS boletas FROM rifa_boletas_oficiales GROUP BY 1');
-        const { rows: resp } = await pool.query(
-            'SELECT respuesta, COUNT(*)::int AS boletas FROM rifa_boletas_oficiales WHERE respuesta IS NOT NULL GROUP BY 1'
-        );
-        const { rows: lotes } = await pool.query(
-            `SELECT l.id, l.tipo, l.canales, l.estado, l.motivo, l.aprobado_por, l.creado_en, CARDINALITY(l.claves) AS clientes,
-                    COUNT(e.id) FILTER (WHERE e.estado = 'enviado')::int AS enviados,
-                    COUNT(e.id) FILTER (WHERE e.estado = 'fallido')::int AS fallidos,
-                    COUNT(e.id) FILTER (WHERE e.estado = 'cancelado')::int AS cancelados
-             FROM rifa_oficial_lotes l LEFT JOIN rifa_oficial_envios e ON e.lote_id = l.id
-             GROUP BY l.id ORDER BY l.id`
-        );
-        const { rows: pruebas } = await pool.query(
-            `SELECT id, tipo, canal, destino, estado, detalle, enviado_en, imagenes_en, respuesta, respondido_en, creado_en
-             FROM rifa_oficial_envios WHERE es_prueba ORDER BY creado_en DESC LIMIT 20`
-        );
-        return res.json({
-            success: true,
-            interruptor: (await config('oficial_envio'))?.valor || 'pausado',
-            flow_ns_oficial: (await config('flow_ns_oficial'))?.valor || null,
-            flow_ns_oficial_ajuste: (await config('flow_ns_oficial_ajuste'))?.valor || null,
-            flow_ns_oficial_confirmar: (await config('flow_ns_oficial_confirmar'))?.valor || null,
-            carga, whatsapp: wa, correo: co, respuestas: resp, lotes, pruebas,
-        });
-    } catch (err) {
-        console.error('[rifa-oficial] resumen:', err.message);
-        return res.status(500).json({ success: false, error: 'Error interno' });
-    }
-});
-
-// POST /config — body: { flow_ns_oficial?, flow_ns_oficial_ajuste?, interruptor?: 'activo'|'pausado' }
-operador.post('/config', async (req, res) => {
-    const b = req.body || {};
-    for (const k of ['flow_ns_oficial', 'flow_ns_oficial_ajuste', 'flow_ns_oficial_confirmar']) {
-        if (b[k] === undefined) continue;
-        if (!/^content[0-9_]+$/.test(String(b[k]))) return res.status(400).json({ success: false, error: `${k} inválido` });
-        await guardarConfig(k, String(b[k]));
-    }
-    if (b.interruptor !== undefined) {
-        if (!['activo', 'pausado'].includes(b.interruptor)) return res.status(400).json({ success: false, error: 'interruptor inválido' });
-        await guardarConfig('oficial_envio', b.interruptor);
-    }
-    return res.json({ success: true });
-});
-
-// GET /clientes?tipo=oficial — lista con el resultado del filtro 1 (para armar lotes)
-operador.get('/clientes', async (req, res) => {
-    const tipo = TIPOS.has(req.query.tipo) ? req.query.tipo : 'oficial';
-    const canales = ['whatsapp', 'correo'];
-    const lista = (await clientes()).map((c) => ({
-        clave: c.clave, nombre: c.nombre, celulares: c.celulares, correos: c.correos, numeros: c.numeros, anuladas: c.anuladas,
-        facturas: c.facturas, sedes: c.sedes, wa_pendiente: c.wa_pendiente, correo_pendiente: c.correo_pendiente,
-        cancelado: c.cancelado, problemas: problemasCliente(c, tipo, canales),
-    }));
-    return res.json({ success: true, tipo, clientes: lista });
-});
-
-// POST /prueba — body: { tipo, clave, canal: 'whatsapp'|'correo', correo_prueba? }
-// Envía el mensaje de ese cliente al número de control (o al correo de prueba)
-// sin marcar nada como enviado.
-operador.post('/prueba', async (req, res) => {
-    const { tipo = 'oficial', clave, canal = 'whatsapp', correo_prueba: correoPrueba } = req.body || {};
-    if (!TIPOS.has(tipo) || !CANALES.has(canal)) return res.status(400).json({ success: false, error: 'tipo o canal inválido' });
-    const [c] = await clientes([String(clave || '')]);
-    if (!c) return res.status(404).json({ success: false, error: 'Cliente no encontrado' });
-    const cc = await conTokens(c);
-    const r = canal === 'whatsapp'
-        ? await enviarWhatsApp(cc, { tipo, prueba: true, actor: req.actor })
-        : await enviarCorreo(cc, { tipo, prueba: true, actor: req.actor, destinoPrueba: String(correoPrueba || '') });
-    return res.json({ success: r.estado === 'enviado', resultado: r, destino: canal === 'whatsapp' ? 'número de control' : correoPrueba });
-});
-
-// POST /lotes — body: { tipo, claves: [...], canales: ['whatsapp','correo'], dry_run }
-// Crea un lote aprobado con una lista cerrada de clientes. Rechaza el lote entero
-// si algún cliente no pasa el filtro 1 o ya está en otro lote activo.
-operador.post('/lotes', async (req, res) => {
-    const { tipo = 'oficial', claves = [], canales = ['whatsapp'], dry_run: dryRun = true } = req.body || {};
-    if (!TIPOS.has(tipo) || !Array.isArray(claves) || !claves.length || claves.length > 60
-        || !Array.isArray(canales) || !canales.length || !canales.every((x) => CANALES.has(x))) {
-        return res.status(400).json({ success: false, error: 'Lote inválido (tipo, 1 a 60 claves, canales whatsapp/correo)' });
-    }
-    const unicas = [...new Set(claves.map(String))];
-    const lista = await clientes(unicas);
-    const encontrados = new Set(lista.map((c) => c.clave));
-    const { rows: enOtro } = await pool.query(
-        `SELECT DISTINCT UNNEST(claves) AS clave FROM rifa_oficial_lotes WHERE estado IN ('aprobado', 'enviando', 'detenido')`
-    );
-    const ocupadas = new Set(enOtro.map((r) => r.clave));
-    const revision = unicas.map((k) => {
-        const c = lista.find((x) => x.clave === k);
-        if (!c) return { clave: k, problemas: ['no existe o no tiene boletas oficiales cargadas'] };
-        const p = problemasCliente(c, tipo, canales);
-        if (ocupadas.has(k)) p.push('ya está en otro lote activo');
-        if (canales.includes('whatsapp') && !c.wa_pendiente) p.push('ya se le envió por WhatsApp');
-        if (canales.includes('correo') && !c.correo_pendiente && !canales.includes('whatsapp')) p.push('ya se le envió por correo');
-        return { clave: k, nombre: c.nombre, numeros: c.numeros, anuladas: c.anuladas, problemas: p };
-    });
-    const conProblemas = revision.filter((r) => r.problemas.length);
-    if (conProblemas.length || dryRun) {
-        return res.status(conProblemas.length ? 422 : 200).json({
-            success: !conProblemas.length, dry_run: !!dryRun, clientes: unicas.length, encontrados: encontrados.size, revision,
-        });
-    }
-    const { rows: [lote] } = await pool.query(
-        `INSERT INTO rifa_oficial_lotes (tipo, claves, canales, aprobado_por) VALUES ($1, $2, $3, $4) RETURNING id`,
-        [tipo, unicas, canales, req.actor]
-    );
-    return res.json({ success: true, lote_id: lote.id, clientes: unicas.length, revision });
-});
-
-// GET /lotes/:id — detalle por cliente
-operador.get('/lotes/:id', async (req, res) => {
-    const { rows: [lote] } = await pool.query('SELECT * FROM rifa_oficial_lotes WHERE id = $1', [Number(req.params.id)]);
-    if (!lote) return res.status(404).json({ success: false });
-    const { rows: envios } = await pool.query(
-        `SELECT id, clave, canal, destino, numeros, anuladas, estado, detalle, enviado_en, imagenes_en, respuesta, respondido_en
-         FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba ORDER BY id`, [lote.id]
-    );
-    return res.json({ success: true, lote, envios });
-});
-
-operador.post('/lotes/:id/detener', async (req, res) => {
-    await pool.query(`UPDATE rifa_oficial_lotes SET estado = 'detenido', motivo = $2, actualizado_en = NOW() WHERE id = $1 AND estado <> 'terminado'`,
-        [Number(req.params.id), `Detenido por ${req.actor}: ${String(req.body?.motivo || '').slice(0, 200)}`]);
-    return res.json({ success: true });
-});
-
-// Reanudar un lote detenido (después de revisar el motivo con el responsable).
-operador.post('/lotes/:id/reanudar', async (req, res) => {
-    const { rowCount } = await pool.query(
-        `UPDATE rifa_oficial_lotes SET estado = 'enviando', motivo = $2, actualizado_en = NOW() WHERE id = $1 AND estado = 'detenido'`,
-        [Number(req.params.id), `Reanudado por ${req.actor}`]
-    );
-    return res.json({ success: rowCount === 1 });
-});
-
 async function pruebaValidada(tipo, canal) {
     if (canal === 'correo') {
         const { rows } = await pool.query(
@@ -474,70 +345,450 @@ async function pruebaValidada(tipo, canal) {
     return rows.length > 0;
 }
 
-// POST /lotes/:id/avanzar — body: { cantidad } (máx. 10). Envía a los siguientes
-// clientes del lote que aún no tienen envío. Se llama repetidamente.
-operador.post('/lotes/:id/avanzar', async (req, res) => {
-    if ((await config('oficial_envio'))?.valor !== 'activo') {
-        return res.status(409).json({ success: false, error: 'El envío oficial está en pausa (interruptor).' });
+// ── Permisos ─────────────────────────────────────────────────────────────────
+// Operador (clave X-Oficial-Operador): acceso total, sin pasos extra.
+// Panel /revisionboletas (rifaAuth: sesión con 2FA ya activo):
+//  - Cualquier cuenta (ADMIN o RIFA): ver todo, detener un lote, pausar el
+//    interruptor, marcar respuestas como atendidas.
+//  - Solo ADMIN: pruebas, enviar (avanzar) y retener boletas.
+//  - Solo ADMIN + código 2FA del momento: aprobar un lote, reanudar un lote
+//    detenido, activar el interruptor y cambiar los flows.
+const pasa = (req, res, next) => next();
+
+function soloAdmin(req, res, next) {
+    if (req.admin?.role !== 'ADMIN') {
+        return res.status(403).json({ success: false, error: 'Solo una cuenta de administrador puede hacer esto.' });
     }
-    const cantidad = Math.min(Math.max(Number(req.body?.cantidad) || 5, 1), MAX_POR_LLAMADA);
-    const r = await conBloqueo(BLOQUEOS.ENVIO_OFICIAL, async () => {
-        const { rows: [lote] } = await pool.query('SELECT * FROM rifa_oficial_lotes WHERE id = $1', [Number(req.params.id)]);
-        if (!lote) return { error: 'Lote no existe', status: 404 };
-        if (!['aprobado', 'enviando'].includes(lote.estado)) return { error: `Lote ${lote.estado}${lote.motivo ? `: ${lote.motivo}` : ''}`, status: 409 };
-        for (const canal of lote.canales) {
-            if (!(await pruebaValidada(lote.tipo, canal))) {
-                return { error: `Falta la prueba de ${canal} (${lote.tipo}) con respuesta registrada en el número/correo de control.`, status: 409 };
-            }
-        }
-        await pool.query(`UPDATE rifa_oficial_lotes SET estado = 'enviando', actualizado_en = NOW() WHERE id = $1`, [lote.id]);
-        const { rows: hechos } = await pool.query('SELECT DISTINCT clave FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba', [lote.id]);
-        const yaHechos = new Set(hechos.map((h) => h.clave));
-        const siguientes = lote.claves.filter((k) => !yaHechos.has(k)).slice(0, cantidad);
-        const resultados = [];
-        for (const k of siguientes) {
-            const [c0] = await clientes([k]);
-            const problemas = c0 ? problemasCliente(c0, lote.tipo, lote.canales) : ['ya no existe'];
-            if (problemas.length) {
-                await pool.query(
-                    `INSERT INTO rifa_oficial_envios (lote_id, clave, tipo, canal, destino, numeros, estado, detalle, actor)
-                     VALUES ($1, $2, $3, 'ninguno', '', $4, 'omitido', $5, $6)`,
-                    [lote.id, k, lote.tipo, c0?.numeros || [], problemas.join('; '), req.actor]
-                );
-                resultados.push({ clave: k, estado: 'omitido', detalle: problemas });
-                continue;
-            }
-            const c = await conTokens(c0);
-            const canalesCliente = [];
-            if (lote.canales.includes('whatsapp') && c.celulares?.length === 1 && celularValido(c.celulares[0]) && c.wa_pendiente) {
-                canalesCliente.push(await enviarWhatsApp(c, { tipo: lote.tipo, prueba: false, actor: req.actor, loteId: lote.id }));
-            }
-            if (lote.canales.includes('correo') && c.correos?.length === 1 && correoValido(c.correos[0]) && c.correo_pendiente) {
-                canalesCliente.push(await enviarCorreo(c, { tipo: lote.tipo, prueba: false, actor: req.actor, loteId: lote.id }));
-            }
-            resultados.push({ clave: k, nombre: c.nombre, numeros: c.numeros, canales: canalesCliente });
-            await new Promise((ok) => setTimeout(ok, 1500));
-        }
-        // Parada automática: fallos > 5 % del lote (mínimo 2).
-        const { rows: [st] } = await pool.query(
-            `SELECT COUNT(*) FILTER (WHERE estado = 'fallido')::int AS fallidos FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba`, [lote.id]
+    return next();
+}
+
+// Un código 2FA solo sirve una vez por cuenta (evita reutilizarlo si alguien lo ve).
+const codigosUsados = new Map();
+async function con2fa(req, res, next) {
+    const codigo = String(req.body?.codigo_2fa || '').replace(/\s/g, '');
+    if (!/^[0-9]{6}$/.test(codigo)) {
+        return res.status(401).json({ success: false, requiere_codigo: true, error: 'Escribe el código de verificación (2FA) de 6 dígitos.' });
+    }
+    const { rows } = await pool.query('SELECT totp_secret FROM admin_usuarios WHERE id = $1 AND activo = TRUE AND totp_enabled', [req.admin.id]);
+    const valido = rows[0]?.totp_secret
+        && speakeasy.totp.verify({ secret: rows[0].totp_secret, encoding: 'base32', token: codigo, window: 1 });
+    const clave = `${req.admin.id}:${codigo}`;
+    if (!valido || codigosUsados.has(clave)) {
+        registrarAlerta('RIFA_SECRETO_INVALIDO', { ip: obtenerIp(req), descripcion: `Código 2FA inválido en envío oficial (${req.admin.usuario})` });
+        return res.status(401).json({ success: false, requiere_codigo: true, error: 'Código 2FA inválido o ya usado. Espera el siguiente código.' });
+    }
+    codigosUsados.set(clave, Date.now());
+    for (const [k, t] of codigosUsados) if (Date.now() - t > 5 * 60 * 1000) codigosUsados.delete(k);
+    return next();
+}
+
+// Encadena middlewares dentro de uno solo (para permisos que dependen del cuerpo).
+const cadena = (...mws) => (req, res, next) => {
+    let i = 0;
+    const sig = (err) => {
+        if (err) return next(err);
+        const mw = mws[i++];
+        if (!mw) return next();
+        return Promise.resolve(mw(req, res, sig)).catch(next);
+    };
+    return sig();
+};
+
+// Envuelve los handlers: un error de BD responde 500 en vez de tumbar el proceso.
+const capturar = (fn) => async (req, res, next) => {
+    try { return await fn(req, res, next); } catch (err) {
+        console.error(`[rifa-oficial] ${req.method} ${req.originalUrl}:`, err.message);
+        if (!res.headersSent) res.status(500).json({ success: false, error: 'Error interno' });
+    }
+};
+
+async function clavesOcupadas() {
+    const { rows } = await pool.query(
+        `SELECT DISTINCT UNNEST(claves) AS clave FROM rifa_oficial_lotes WHERE estado IN ('aprobado', 'enviando', 'detenido')`
+    );
+    return new Set(rows.map((r) => r.clave));
+}
+
+// Mismas reglas para la propuesta automática y para crear el lote.
+function problemasLote(c, tipo, canales, ocupadas) {
+    const p = problemasCliente(c, tipo, canales);
+    if (ocupadas.has(c.clave)) p.push('ya está en otro lote activo');
+    if (canales.includes('whatsapp') && !c.wa_pendiente) p.push('ya se le envió por WhatsApp');
+    if (canales.includes('correo') && !c.correo_pendiente && !canales.includes('whatsapp')) p.push('ya se le envió por correo');
+    return p;
+}
+
+// Rutas de operación del envío oficial. Se montan dos veces: para el operador
+// (clave) y para el panel /revisionboletas (sesión + permisos).
+function montarOperacion(r, { esPanel }) {
+    const admin = esPanel ? soloAdmin : pasa;
+    const admin2fa = esPanel ? cadena(soloAdmin, con2fa) : pasa;
+
+    // GET /resumen — estado general, configuración, lotes y avance por sede
+    r.get('/resumen', capturar(async (req, res) => {
+        const { rows: [carga] } = await pool.query(
+            `SELECT COUNT(*)::int AS boletas, COUNT(*) FILTER (WHERE anulada)::int AS anuladas,
+                    COUNT(*) FILTER (WHERE pdf IS NOT NULL)::int AS con_pdf FROM rifa_boletas_oficiales`
         );
-        const limite = Math.max(2, Math.ceil(lote.claves.length * 0.05));
-        let estado = 'enviando';
-        if (st.fallidos >= limite) {
-            estado = 'detenido';
-            await pool.query(`UPDATE rifa_oficial_lotes SET estado = 'detenido', motivo = $2, actualizado_en = NOW() WHERE id = $1`,
-                [lote.id, `Parada automática: ${st.fallidos} envíos fallidos (límite ${limite})`]);
-        } else if (lote.claves.every((k) => yaHechos.has(k) || siguientes.includes(k))) {
-            estado = 'terminado';
-            await pool.query(`UPDATE rifa_oficial_lotes SET estado = 'terminado', actualizado_en = NOW() WHERE id = $1`, [lote.id]);
+        const { rows: wa } = await pool.query('SELECT wa_estado AS estado, COUNT(*)::int AS boletas FROM rifa_boletas_oficiales GROUP BY 1');
+        const { rows: co } = await pool.query('SELECT correo_estado AS estado, COUNT(*)::int AS boletas FROM rifa_boletas_oficiales GROUP BY 1');
+        const { rows: resp } = await pool.query(
+            'SELECT respuesta, COUNT(*)::int AS boletas FROM rifa_boletas_oficiales WHERE respuesta IS NOT NULL GROUP BY 1'
+        );
+        const { rows: porSede } = await pool.query(
+            `SELECT rb.sede,
+                    COUNT(*) FILTER (WHERE NOT o.anulada)::int AS validas,
+                    COUNT(*) FILTER (WHERE NOT o.anulada AND (o.wa_estado = 'enviado' OR o.correo_estado = 'enviado'))::int AS enviadas,
+                    COUNT(*) FILTER (WHERE NOT o.anulada AND o.respuesta IN ('ok', 'entendido'))::int AS confirmadas,
+                    COUNT(*) FILTER (WHERE NOT o.anulada AND o.respuesta IN ('error', 'duda'))::int AS con_problema,
+                    COUNT(*) FILTER (WHERE NOT o.anulada AND o.wa_estado <> 'enviado' AND o.correo_estado <> 'enviado')::int AS pendientes,
+                    COUNT(*) FILTER (WHERE o.anulada)::int AS anuladas
+             FROM rifa_boletas_oficiales o JOIN rifa_boletas rb ON rb.numero = o.numero
+             GROUP BY rb.sede ORDER BY rb.sede`
+        );
+        const { rows: lotes } = await pool.query(
+            `SELECT l.id, l.tipo, l.canales, l.estado, l.motivo, l.aprobado_por, l.creado_en, l.actualizado_en, CARDINALITY(l.claves) AS clientes,
+                    COUNT(DISTINCT e.clave) FILTER (WHERE e.estado <> 'enviando')::int AS procesados,
+                    COUNT(e.id) FILTER (WHERE e.estado = 'enviado')::int AS enviados,
+                    COUNT(e.id) FILTER (WHERE e.estado = 'fallido')::int AS fallidos,
+                    COUNT(e.id) FILTER (WHERE e.estado = 'cancelado')::int AS cancelados,
+                    COUNT(e.id) FILTER (WHERE e.estado = 'omitido')::int AS omitidos,
+                    COUNT(e.id) FILTER (WHERE e.respuesta IN ('ok', 'entendido'))::int AS confirmados,
+                    COUNT(e.id) FILTER (WHERE e.respuesta IN ('error', 'duda'))::int AS con_problema
+             FROM rifa_oficial_lotes l LEFT JOIN rifa_oficial_envios e ON e.lote_id = l.id AND NOT e.es_prueba
+             GROUP BY l.id ORDER BY l.id`
+        );
+        const { rows: pruebas } = await pool.query(
+            `SELECT id, tipo, canal, destino, estado, detalle, enviado_en, imagenes_en, respuesta, respondido_en, creado_en
+             FROM rifa_oficial_envios WHERE es_prueba ORDER BY creado_en DESC LIMIT 20`
+        );
+        const { rows: [aten] } = await pool.query(
+            `SELECT COUNT(*) FILTER (WHERE atendido_en IS NULL)::int AS por_atender, COUNT(*)::int AS total
+             FROM rifa_oficial_envios WHERE NOT es_prueba AND respuesta IN ('error', 'duda')`
+        );
+        const { rows: [ret] } = await pool.query('SELECT COUNT(*)::int AS boletas FROM rifa_oficial_retenidas');
+        const pruebasOk = {};
+        for (const tipo of TIPOS) for (const canal of CANALES) pruebasOk[`${tipo}_${canal}`] = await pruebaValidada(tipo, canal);
+        return res.json({
+            success: true,
+            interruptor: (await config('oficial_envio'))?.valor || 'pausado',
+            flow_ns_oficial: (await config('flow_ns_oficial'))?.valor || null,
+            flow_ns_oficial_ajuste: (await config('flow_ns_oficial_ajuste'))?.valor || null,
+            flow_ns_oficial_confirmar: (await config('flow_ns_oficial_confirmar'))?.valor || null,
+            carga, whatsapp: wa, correo: co, respuestas: resp, por_sede: porSede, lotes, pruebas, pruebas_ok: pruebasOk,
+            por_atender: aten.por_atender, respuestas_problema: aten.total, retenidas: ret.boletas,
+        });
+    }));
+
+    // POST /config — body: { flow_ns_oficial?, flow_ns_oficial_ajuste?, flow_ns_oficial_confirmar?, interruptor?: 'activo'|'pausado', codigo_2fa? }
+    // Pausar lo puede hacer cualquier cuenta; activar o cambiar flows exige ADMIN + 2FA.
+    const soloPausa = (b) => Object.keys(b || {}).filter((k) => k !== 'codigo_2fa').every((k) => k === 'interruptor') && b?.interruptor === 'pausado';
+    r.post('/config', (req, res, next) => (soloPausa(req.body) ? next() : admin2fa(req, res, next)), capturar(async (req, res) => {
+        const b = req.body || {};
+        for (const k of ['flow_ns_oficial', 'flow_ns_oficial_ajuste', 'flow_ns_oficial_confirmar']) {
+            if (b[k] === undefined) continue;
+            if (!/^content[0-9_]+$/.test(String(b[k]))) return res.status(400).json({ success: false, error: `${k} inválido` });
+            await guardarConfig(k, String(b[k]));
         }
-        return { resultados, estado_lote: estado, pendientes: lote.claves.length - yaHechos.size - siguientes.length };
-    });
-    if (r.ocupado) return res.status(409).json({ success: false, error: 'Ya hay un envío oficial en curso.' });
-    if (r.valor.error) return res.status(r.valor.status).json({ success: false, error: r.valor.error });
-    return res.json({ success: true, ...r.valor });
+        if (b.interruptor !== undefined) {
+            if (!['activo', 'pausado'].includes(b.interruptor)) return res.status(400).json({ success: false, error: 'interruptor inválido' });
+            await guardarConfig('oficial_envio', b.interruptor);
+            await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) VALUES (NULL, 'oficial_interruptor', $1, $2)`,
+                [`Interruptor del envío oficial: ${b.interruptor}`, req.actor]).catch(() => {});
+        }
+        return res.json({ success: true });
+    }));
+
+    // GET /clientes?tipo=oficial — lista con el resultado del filtro 1 (para armar lotes)
+    r.get('/clientes', capturar(async (req, res) => {
+        const tipo = TIPOS.has(req.query.tipo) ? req.query.tipo : 'oficial';
+        const canales = ['whatsapp', 'correo'];
+        const lista = (await clientes()).map((c) => ({
+            clave: c.clave, nombre: c.nombre, celulares: c.celulares, correos: c.correos, numeros: c.numeros, anuladas: c.anuladas,
+            facturas: c.facturas, sedes: c.sedes, wa_pendiente: c.wa_pendiente, correo_pendiente: c.correo_pendiente,
+            cancelado: c.cancelado, retenidas: c.retenidas, problemas: problemasCliente(c, tipo, canales),
+        }));
+        return res.json({ success: true, tipo, clientes: lista });
+    }));
+
+    // GET /propuesta?tipo=oficial&cantidad=50&canales=whatsapp,correo
+    // Los siguientes clientes que pueden ir en un lote (en orden de boleta), y
+    // cuántos quedaron fuera por cada motivo.
+    r.get('/propuesta', capturar(async (req, res) => {
+        const tipo = TIPOS.has(req.query.tipo) ? req.query.tipo : 'oficial';
+        const canales = String(req.query.canales || 'whatsapp,correo').split(',').filter((x) => CANALES.has(x));
+        if (!canales.length) return res.status(400).json({ success: false, error: 'canales inválidos' });
+        const cantidad = Math.min(Math.max(Number(req.query.cantidad) || 50, 1), 60);
+        const ocupadas = await clavesOcupadas();
+        const excluidos = {};
+        const aptos = [];
+        for (const c of await clientes()) {
+            const p = problemasLote(c, tipo, canales, ocupadas);
+            if (p.length) { for (const m of p) excluidos[m.replace(/:.*$/, '')] = (excluidos[m.replace(/:.*$/, '')] || 0) + 1; continue; }
+            aptos.push(c);
+        }
+        aptos.sort((a, b) => a.numeros[0] - b.numeros[0]);
+        const elegidos = aptos.slice(0, cantidad).map((c) => ({
+            clave: c.clave, nombre: c.nombre, sedes: c.sedes, facturas: c.facturas, numeros: c.numeros, anuladas: c.anuladas,
+            celular: (c.celulares || [])[0] || null, correo: (c.correos || [])[0] || null,
+        }));
+        return res.json({ success: true, tipo, canales, disponibles: aptos.length, clientes: elegidos, excluidos });
+    }));
+
+    // POST /prueba — body: { tipo, clave, canal: 'whatsapp'|'correo', correo_prueba? }
+    // Envía el mensaje de ese cliente al número de control (o al correo de prueba)
+    // sin marcar nada como enviado.
+    r.post('/prueba', admin, capturar(async (req, res) => {
+        const { tipo = 'oficial', clave, canal = 'whatsapp', correo_prueba: correoPrueba } = req.body || {};
+        if (!TIPOS.has(tipo) || !CANALES.has(canal)) return res.status(400).json({ success: false, error: 'tipo o canal inválido' });
+        const [c] = await clientes([String(clave || '')]);
+        if (!c) return res.status(404).json({ success: false, error: 'Cliente no encontrado' });
+        const cc = await conTokens(c);
+        const r2 = canal === 'whatsapp'
+            ? await enviarWhatsApp(cc, { tipo, prueba: true, actor: req.actor })
+            : await enviarCorreo(cc, { tipo, prueba: true, actor: req.actor, destinoPrueba: String(correoPrueba || '') });
+        return res.json({ success: r2.estado === 'enviado', resultado: r2, destino: canal === 'whatsapp' ? 'número de control' : correoPrueba });
+    }));
+
+    // POST /lotes — body: { tipo, claves: [...], canales: ['whatsapp','correo'], dry_run, confirmacion?, codigo_2fa? }
+    // Crea un lote aprobado con una lista cerrada de clientes. Rechaza el lote entero
+    // si algún cliente no pasa el filtro 1 o ya está en otro lote activo.
+    // En el panel, aprobar (dry_run=false) exige ADMIN + 2FA y escribir el número de clientes.
+    r.post('/lotes', (req, res, next) => (req.body?.dry_run === false ? admin2fa(req, res, next) : next()), capturar(async (req, res) => {
+        const { tipo = 'oficial', claves = [], canales = ['whatsapp'], dry_run: dryRun = true } = req.body || {};
+        if (!TIPOS.has(tipo) || !Array.isArray(claves) || !claves.length || claves.length > 60
+            || !Array.isArray(canales) || !canales.length || !canales.every((x) => CANALES.has(x))) {
+            return res.status(400).json({ success: false, error: 'Lote inválido (tipo, 1 a 60 claves, canales whatsapp/correo)' });
+        }
+        const unicas = [...new Set(claves.map(String))];
+        if (esPanel && dryRun === false && String(req.body?.confirmacion || '').trim() !== String(unicas.length)) {
+            return res.status(400).json({ success: false, error: `Para aprobar escribe el número de clientes del lote (${unicas.length}).` });
+        }
+        const lista = await clientes(unicas);
+        const ocupadas = await clavesOcupadas();
+        const revision = unicas.map((k) => {
+            const c = lista.find((x) => x.clave === k);
+            if (!c) return { clave: k, problemas: ['no existe o no tiene boletas oficiales cargadas'] };
+            return { clave: k, nombre: c.nombre, numeros: c.numeros, anuladas: c.anuladas, problemas: problemasLote(c, tipo, canales, ocupadas) };
+        });
+        const conProblemas = revision.filter((x) => x.problemas.length);
+        if (conProblemas.length || dryRun) {
+            return res.status(conProblemas.length ? 422 : 200).json({
+                success: !conProblemas.length, dry_run: !!dryRun, clientes: unicas.length, encontrados: lista.length, revision,
+            });
+        }
+        const { rows: [lote] } = await pool.query(
+            `INSERT INTO rifa_oficial_lotes (tipo, claves, canales, aprobado_por) VALUES ($1, $2, $3, $4) RETURNING id`,
+            [tipo, unicas, canales, req.actor]
+        );
+        return res.json({ success: true, lote_id: lote.id, clientes: unicas.length, revision });
+    }));
+
+    // GET /lotes/:id — detalle por cliente (nombre, boletas, envíos y respuestas)
+    r.get('/lotes/:id', capturar(async (req, res) => {
+        const { rows: [lote] } = await pool.query('SELECT * FROM rifa_oficial_lotes WHERE id = $1', [Number(req.params.id)]);
+        if (!lote) return res.status(404).json({ success: false });
+        const { rows: envios } = await pool.query(
+            `SELECT id, clave, canal, destino, numeros, anuladas, estado, detalle, enviado_en, imagenes_en, respuesta, respondido_en,
+                    atendido_en, atendido_por, atendido_nota
+             FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba ORDER BY id`, [lote.id]
+        );
+        const datos = await clientes(lote.claves);
+        const { rows: huellas } = await pool.query(
+            'SELECT numero, sha256 FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[])',
+            [datos.flatMap((c) => [...c.numeros, ...c.anuladas])]
+        );
+        const sha = Object.fromEntries(huellas.map((h) => [h.numero, h.sha256]));
+        const detalle = lote.claves.map((k) => {
+            const c = datos.find((x) => x.clave === k);
+            return {
+                clave: k, nombre: c?.nombre || '(sin datos)', sedes: c?.sedes || [], facturas: c?.facturas || [],
+                numeros: c?.numeros || [], anuladas: c?.anuladas || [], celular: (c?.celulares || [])[0] || null,
+                correo: (c?.correos || [])[0] || null, envios: envios.filter((e) => e.clave === k),
+            };
+        });
+        const { claves, ...sinClaves } = lote;
+        return res.json({ success: true, lote: sinClaves, clientes: detalle, envios, sha256: sha });
+    }));
+
+    r.post('/lotes/:id/detener', capturar(async (req, res) => {
+        const motivo = String(req.body?.motivo || '').trim().slice(0, 200);
+        if (esPanel && !motivo) return res.status(400).json({ success: false, error: 'Escribe el motivo para detener el lote.' });
+        const { rowCount } = await pool.query(
+            `UPDATE rifa_oficial_lotes SET estado = 'detenido', motivo = $2, actualizado_en = NOW() WHERE id = $1 AND estado NOT IN ('terminado', 'detenido')`,
+            [Number(req.params.id), `Detenido por ${req.actor}: ${motivo}`]
+        );
+        return res.json({ success: rowCount === 1, ...(rowCount ? {} : { error: 'El lote ya estaba detenido o terminado.' }) });
+    }));
+
+    // Reanudar un lote detenido (después de revisar el motivo con el responsable).
+    r.post('/lotes/:id/reanudar', admin2fa, capturar(async (req, res) => {
+        const { rowCount } = await pool.query(
+            `UPDATE rifa_oficial_lotes SET estado = 'enviando', motivo = $2, actualizado_en = NOW() WHERE id = $1 AND estado = 'detenido'`,
+            [Number(req.params.id), `Reanudado por ${req.actor}`]
+        );
+        return res.json({ success: rowCount === 1 });
+    }));
+
+    // POST /lotes/:id/avanzar — body: { cantidad } (máx. 10). Envía a los siguientes
+    // clientes del lote que aún no tienen envío. Se llama repetidamente.
+    r.post('/lotes/:id/avanzar', admin, capturar(async (req, res) => {
+        if ((await config('oficial_envio'))?.valor !== 'activo') {
+            return res.status(409).json({ success: false, error: 'El envío oficial está en pausa (interruptor).' });
+        }
+        const cantidad = Math.min(Math.max(Number(req.body?.cantidad) || 5, 1), MAX_POR_LLAMADA);
+        const r2 = await conBloqueo(BLOQUEOS.ENVIO_OFICIAL, async () => {
+            const { rows: [lote] } = await pool.query('SELECT * FROM rifa_oficial_lotes WHERE id = $1', [Number(req.params.id)]);
+            if (!lote) return { error: 'Lote no existe', status: 404 };
+            if (!['aprobado', 'enviando'].includes(lote.estado)) return { error: `Lote ${lote.estado}${lote.motivo ? `: ${lote.motivo}` : ''}`, status: 409 };
+            for (const canal of lote.canales) {
+                if (!(await pruebaValidada(lote.tipo, canal))) {
+                    return { error: `Falta la prueba de ${canal} (${lote.tipo}) con respuesta registrada en el número/correo de control.`, status: 409 };
+                }
+            }
+            await pool.query(`UPDATE rifa_oficial_lotes SET estado = 'enviando', actualizado_en = NOW() WHERE id = $1`, [lote.id]);
+            const { rows: hechos } = await pool.query('SELECT DISTINCT clave FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba', [lote.id]);
+            const yaHechos = new Set(hechos.map((h) => h.clave));
+            const siguientes = lote.claves.filter((k) => !yaHechos.has(k)).slice(0, cantidad);
+            const resultados = [];
+            for (const k of siguientes) {
+                // Si alguien detuvo el lote mientras se enviaba esta tanda, no seguir.
+                const { rows: [vivo] } = await pool.query('SELECT estado FROM rifa_oficial_lotes WHERE id = $1', [lote.id]);
+                if (!['aprobado', 'enviando'].includes(vivo.estado)) break;
+                const [c0] = await clientes([k]);
+                const problemas = c0 ? problemasCliente(c0, lote.tipo, lote.canales) : ['ya no existe'];
+                if (problemas.length) {
+                    await pool.query(
+                        `INSERT INTO rifa_oficial_envios (lote_id, clave, tipo, canal, destino, numeros, estado, detalle, actor)
+                         VALUES ($1, $2, $3, 'ninguno', '', $4, 'omitido', $5, $6)`,
+                        [lote.id, k, lote.tipo, c0?.numeros || [], problemas.join('; '), req.actor]
+                    );
+                    resultados.push({ clave: k, estado: 'omitido', detalle: problemas });
+                    continue;
+                }
+                const c = await conTokens(c0);
+                const canalesCliente = [];
+                if (lote.canales.includes('whatsapp') && c.celulares?.length === 1 && celularValido(c.celulares[0]) && c.wa_pendiente) {
+                    canalesCliente.push(await enviarWhatsApp(c, { tipo: lote.tipo, prueba: false, actor: req.actor, loteId: lote.id }));
+                }
+                if (lote.canales.includes('correo') && c.correos?.length === 1 && correoValido(c.correos[0]) && c.correo_pendiente) {
+                    canalesCliente.push(await enviarCorreo(c, { tipo: lote.tipo, prueba: false, actor: req.actor, loteId: lote.id }));
+                }
+                resultados.push({ clave: k, nombre: c.nombre, numeros: c.numeros, canales: canalesCliente });
+                await new Promise((ok) => setTimeout(ok, PAUSA_ENTRE_CLIENTES));
+            }
+            const { rows: hechos2 } = await pool.query('SELECT DISTINCT clave FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba', [lote.id]);
+            const hechosAhora = new Set(hechos2.map((h) => h.clave));
+            // Parada automática: fallos > 5 % del lote (mínimo 2).
+            const { rows: [st] } = await pool.query(
+                `SELECT COUNT(*) FILTER (WHERE estado = 'fallido')::int AS fallidos FROM rifa_oficial_envios WHERE lote_id = $1 AND NOT es_prueba`, [lote.id]
+            );
+            const limite = Math.max(2, Math.ceil(lote.claves.length * 0.05));
+            const { rows: [actual] } = await pool.query('SELECT estado FROM rifa_oficial_lotes WHERE id = $1', [lote.id]);
+            let estado = actual.estado;
+            if (st.fallidos >= limite && estado !== 'detenido') {
+                estado = 'detenido';
+                await pool.query(`UPDATE rifa_oficial_lotes SET estado = 'detenido', motivo = $2, actualizado_en = NOW() WHERE id = $1`,
+                    [lote.id, `Parada automática: ${st.fallidos} envíos fallidos (límite ${limite})`]);
+            } else if (estado === 'enviando' && lote.claves.every((k) => hechosAhora.has(k))) {
+                estado = 'terminado';
+                await pool.query(`UPDATE rifa_oficial_lotes SET estado = 'terminado', actualizado_en = NOW() WHERE id = $1 AND estado = 'enviando'`, [lote.id]);
+            }
+            return { resultados, estado_lote: estado, pendientes: lote.claves.filter((k) => !hechosAhora.has(k)).length };
+        });
+        if (r2.ocupado) return res.status(409).json({ success: false, error: 'Ya hay un envío oficial en curso.' });
+        if (r2.valor.error) return res.status(r2.valor.status).json({ success: false, error: r2.valor.error });
+        return res.json({ success: true, ...r2.valor });
+    }));
+
+    // GET /boletas/:numero/imagen — imagen oficial (para revisar en el panel)
+    r.get('/boletas/:numero/imagen', capturar(async (req, res) => {
+        const { rows } = await pool.query('SELECT imagen, sha256 FROM rifa_boletas_oficiales WHERE numero = $1', [Number(req.params.numero)]);
+        if (!rows.length) return res.status(404).json({ success: false });
+        res.set('Content-Type', 'image/jpeg');
+        res.set('Cache-Control', 'private, no-store');
+        res.set('X-Sha256', rows[0].sha256);
+        return res.send(rows[0].imagen);
+    }));
+
+    // GET /por-atender — clientes que respondieron "Hay un error" o "Tengo dudas"
+    r.get('/por-atender', capturar(async (req, res) => {
+        const { rows } = await pool.query(
+            `SELECT id, lote_id, clave, canal, numeros, anuladas, respuesta, respondido_en, atendido_en, atendido_por, atendido_nota
+             FROM rifa_oficial_envios WHERE NOT es_prueba AND respuesta IN ('error', 'duda')
+             ORDER BY (atendido_en IS NULL) DESC, respondido_en DESC`
+        );
+        const datos = await clientes([...new Set(rows.map((x) => x.clave))]);
+        return res.json({
+            success: true,
+            respuestas: rows.map((x) => {
+                const c = datos.find((d) => d.clave === x.clave);
+                return {
+                    ...x, nombre: c?.nombre || '(sin datos)', sedes: c?.sedes || [], facturas: c?.facturas || [],
+                    celular: (c?.celulares || [])[0] || null, correo: (c?.correos || [])[0] || null,
+                };
+            }),
+        });
+    }));
+
+    // POST /envios/:id/atendido — body: { nota } (qué se hizo con el cliente)
+    r.post('/envios/:id/atendido', capturar(async (req, res) => {
+        const nota = String(req.body?.nota || '').trim().slice(0, 500);
+        if (!nota) return res.status(400).json({ success: false, error: 'Escribe qué se hizo con el cliente.' });
+        const { rows } = await pool.query(
+            `UPDATE rifa_oficial_envios SET atendido_en = NOW(), atendido_por = $2, atendido_nota = $3
+             WHERE id = $1 AND NOT es_prueba AND respuesta IN ('error', 'duda') RETURNING numeros, anuladas`,
+            [Number(req.params.id), req.actor, nota]
+        );
+        if (!rows.length) return res.status(404).json({ success: false, error: 'Respuesta no encontrada' });
+        await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) SELECT unnest($1::int[]), 'oficial_atendido', $2, $3`,
+            [[...rows[0].numeros, ...(rows[0].anuladas || [])], nota, req.actor]);
+        return res.json({ success: true });
+    }));
+
+    // Boletas retenidas: no se envían hasta que se aclaren (p. ej. factura en revisión).
+    r.get('/retenciones', capturar(async (req, res) => {
+        const { rows } = await pool.query(
+            `SELECT t.numero, t.motivo, t.actor, t.creado_en, rb.nombre, rb.cedula, rb.sede, rb.factura
+             FROM rifa_oficial_retenidas t LEFT JOIN rifa_boletas rb ON rb.numero = t.numero ORDER BY t.numero`
+        );
+        return res.json({ success: true, retenidas: rows });
+    }));
+
+    // POST /retenciones — body: { numero, motivo } para retener; { numero, quitar: true } para liberar
+    r.post('/retenciones', admin, capturar(async (req, res) => {
+        const numero = Number(req.body?.numero);
+        if (!Number.isInteger(numero) || numero < 1) return res.status(400).json({ success: false, error: 'Número de boleta inválido' });
+        if (req.body?.quitar === true) {
+            const { rowCount } = await pool.query('DELETE FROM rifa_oficial_retenidas WHERE numero = $1', [numero]);
+            if (rowCount) await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) VALUES ($1, 'oficial_liberada', 'Retención quitada', $2)`, [numero, req.actor]);
+            return res.json({ success: rowCount === 1 });
+        }
+        const motivo = String(req.body?.motivo || '').trim().slice(0, 300);
+        if (!motivo) return res.status(400).json({ success: false, error: 'Escribe el motivo de la retención.' });
+        const { rows: existe } = await pool.query('SELECT 1 FROM rifa_boletas_oficiales WHERE numero = $1', [numero]);
+        if (!existe.length) return res.status(404).json({ success: false, error: 'Esa boleta no tiene versión oficial cargada.' });
+        await pool.query(
+            `INSERT INTO rifa_oficial_retenidas (numero, motivo, actor) VALUES ($1, $2, $3)
+             ON CONFLICT (numero) DO UPDATE SET motivo = EXCLUDED.motivo, actor = EXCLUDED.actor, creado_en = NOW()`,
+            [numero, motivo, req.actor]
+        );
+        await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) VALUES ($1, 'oficial_retenida', $2, $3)`, [numero, motivo, req.actor]);
+        return res.json({ success: true });
+    }));
+}
+
+const operador = express.Router();
+operador.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false }), verificarOperador);
+montarOperacion(operador, { esPanel: false });
+
+// ── Panel /revisionboletas: /api/admin/rifa/oficial ──────────────────────────
+const adminRouter = express.Router();
+adminRouter.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false }), rifaAuth, (req, res, next) => {
+    req.actor = `panel:${String(req.admin.usuario || req.admin.id).slice(0, 40)}`;
+    next();
 });
+montarOperacion(adminRouter, { esPanel: true });
 
 // ── Público: /api/rifa/oficial ───────────────────────────────────────────────
 const publicRouter = express.Router();
@@ -691,4 +942,4 @@ publicRouter.post('/correo/:token', express.urlencoded({ extended: false, limit:
         : paginaCorreo('Gracias por avisarnos', 'Revisaremos tus datos y te contactaremos. Si quieres, escríbenos por WhatsApp al 323 383 3253.'));
 }));
 
-module.exports = { publicRouter };
+module.exports = { publicRouter, adminRouter };

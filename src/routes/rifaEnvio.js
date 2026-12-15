@@ -210,6 +210,14 @@ async function asegurarTokens(numeros) {
 const adminRouter = express.Router();
 adminRouter.use(rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: true, legacyHeaders: false }), rifaAuth);
 
+// Las boletas anteriores fueron reemplazadas por las oficiales (sorteo del 29-ene-2027).
+// Ningún envío, prueba o reintento con el diseño viejo puede salir: se bloquea aquí,
+// en el servidor, no solo en el panel. Las oficiales se envían desde /api/admin/rifa/oficial.
+adminRouter.post(['/config', '/prueba', '/lote', '/recordatorio/config', '/recordatorio/prueba', '/recordatorio/lote', '/contacto-manychat', '/reintentar-fallidos'], (req, res) => res.status(410).json({
+    success: false, bloqueado: true,
+    error: 'Las boletas anteriores fueron reemplazadas por las oficiales. Usa la pestaña "Boletas oficiales".',
+}));
+
 // GET /resumen — configuración, clientes listos y bitácora de envíos
 adminRouter.get('/resumen', async (req, res) => {
     try {
