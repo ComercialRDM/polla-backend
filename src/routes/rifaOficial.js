@@ -31,11 +31,12 @@ const { interno: { resolverSubscriber, suscripcionCancelada, nombreSaludo, verif
 // Tipos: 'oficial' (plantilla sorteo_boleta_oficial, imagen en el encabezado),
 // 'ajuste' (plantilla sorteo_boleta_oficial_ajuste, clientes con una boleta anulada) y
 // 'nuevas' (plantilla sorteo_boletas_nuevas_util): boletas emitidas EN VIVO después de
-// la reemisión (oficial generada por el backend: en_vivo). Solo lleva las boletas
-// oficiales del cliente que siguen pendientes por los dos canales (aunque ya haya
-// recibido otras antes), de cortes horarios ya cerrados, y solo en horario de oficina.
-// Los envíos marcan únicamente esas boletas. Quien aún no recibió la reemisión va
-// primero en un lote 'oficial'.
+// la reemisión. Solo lleva las boletas oficiales del cliente que siguen pendientes por
+// los dos canales, de cortes horarios ya cerrados, y solo en horario de oficina; los
+// envíos marcan únicamente esas boletas. Partición por cliente (ver particion()): quien
+// ya recibió algo → todas sus pendientes van en 'nuevas'; quien nunca recibió nada y
+// solo tiene boletas en vivo → 'nuevas' (no 'oficial'); quien nunca recibió nada y
+// tiene alguna de la reemisión → 'oficial'.
 //
 // Regla del concurso: todo lote va por WhatsApp Y correo (canales obligatorios). Un
 // cliente que solo tenga uno de los dos datos válidos recibe por el que tenga, y eso
@@ -198,13 +199,13 @@ const SQL_CLIENTES = `
            BOOL_AND(wa_estado = 'pendiente') AS wa_pendiente, BOOL_AND(correo_estado = 'pendiente') AS correo_pendiente,
            JSON_AGG(JSON_BUILD_OBJECT('numero', numero, 'factura', factura, 'total', ajuste_total, 'corresponden', ajuste_corresponden))
                FILTER (WHERE of_anulada) AS ajuste,
-           -- Boletas nuevas: oficiales generadas en vivo, válidas, que no han salido por ningún canal.
-           COALESCE(ARRAY_AGG(numero ORDER BY numero) FILTER (WHERE NOT of_anulada AND sin_enviar AND en_vivo), '{}') AS nuevas,
-           COALESCE(JSON_AGG(JSON_BUILD_OBJECT('numero', numero, 'corte', corte, 'pago_pendiente', pago_pendiente,
+           -- Oficiales válidas que no han salido por ningún canal (la partición entre
+           -- 'oficial' y 'nuevas' se decide en clientes()).
+           COALESCE(JSON_AGG(JSON_BUILD_OBJECT('numero', numero, 'corte', corte, 'pago_pendiente', pago_pendiente, 'en_vivo', en_vivo,
                                                'revision', revision_estado, 'factura', factura, 'sede', sede) ORDER BY numero)
-               FILTER (WHERE NOT of_anulada AND sin_enviar AND en_vivo), '[]') AS nuevas_info,
+               FILTER (WHERE NOT of_anulada AND sin_enviar), '[]') AS pendientes_info,
            COALESCE(BOOL_OR(of_anulada AND sin_enviar), FALSE) AS ajuste_pendiente,
-           COALESCE(BOOL_OR(NOT of_anulada AND sin_enviar AND NOT en_vivo), FALSE) AS reemision_pendiente
+           COALESCE(BOOL_OR(wa_estado = 'enviado' OR correo_estado = 'enviado'), FALSE) AS ya_recibio
     FROM b GROUP BY clave`;
 
 async function clientes(claves) {
@@ -214,9 +215,29 @@ async function clientes(claves) {
     const { rows: ret } = await pool.query('SELECT numero, motivo FROM rifa_oficial_retenidas');
     const retenidas = new Map(ret.map((r) => [r.numero, r.motivo]));
     return rows.map((c) => ({
-        ...c, cancelado: (c.celulares || []).some((x) => cancelados.has(x)),
+        ...c, ...particion(c), cancelado: (c.celulares || []).some((x) => cancelados.has(x)),
         retenidas: [...c.numeros, ...c.anuladas].filter((n) => retenidas.has(n)).map((n) => ({ numero: n, motivo: retenidas.get(n) })),
     }));
+}
+
+// Partición limpia entre 'oficial' y 'nuevas' (por cliente, sobre sus oficiales válidas
+// pendientes por los dos canales):
+//  - Ya recibió alguna boleta (WhatsApp o correo 'enviado'): TODAS sus pendientes son
+//    nuevas, en vivo o no (p. ej. boletas cargadas a mano desde la reemisión).
+//  - Nunca recibió nada y todas sus pendientes son en vivo: va en 'nuevas' y se excluye
+//    del lote 'oficial'.
+//  - Nunca recibió nada y tiene alguna pendiente no en vivo: va en 'oficial' (todas sus
+//    boletas, como siempre) y se excluye de 'nuevas'.
+function particion(c) {
+    const pend = c.pendientes_info || [];
+    const todasEnVivo = pend.length > 0 && pend.every((i) => i.en_vivo);
+    const info = c.ya_recibio ? pend : pend.filter((i) => i.en_vivo);
+    return {
+        nuevas_info: info,
+        nuevas: info.map((i) => i.numero),
+        va_en_nuevas: !c.ya_recibio && todasEnVivo,
+        reemision_pendiente: !c.ya_recibio && pend.some((i) => !i.en_vivo),
+    };
 }
 
 // FILTRO 1 (datos), aplicado en el servidor al crear el lote y otra vez justo antes
@@ -227,6 +248,7 @@ function problemasCliente(c, tipo, canales) {
     for (const r of c.retenidas || []) p.push(`boleta ${n3(r.numero)} retenida: ${r.motivo}`);
     if (!c.numeros.length) p.push(tipo === 'nuevas' ? 'sin boletas nuevas pendientes (de cortes cerrados)' : 'sin boletas oficiales válidas');
     if (tipo === 'oficial' && c.anuladas.length) p.push('tiene boletas anuladas: va en el lote de ajuste');
+    if (tipo === 'oficial' && c.va_en_nuevas) p.push('va en un lote de boletas nuevas');
     if (tipo === 'ajuste' && !c.anuladas.length) p.push('no tiene boletas anuladas: va en un lote normal');
     if (tipo === 'nuevas') {
         if (c.ajuste_pendiente) p.push('tiene boletas anuladas sin el aviso de ajuste: va primero en el lote de ajuste');
