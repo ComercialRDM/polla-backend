@@ -165,6 +165,12 @@ const pesos = (v) => `$${Math.round(Number(v)).toLocaleString('es-CO').replace(/
 const cel10 = (v) => String(v || '').replace(/[^0-9]/g, '').slice(-10);
 const celularValido = (v) => /^3[0-9]{9}$/.test(cel10(v));
 const correoValido = (c) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(String(c || '').trim());
+// Excepción aprobada por el usuario (16-dic-2026), SOLO para estas cédulas: el cliente tiene
+// dos correos distintos registrados y se le envía a los dos en el mismo correo.
+const CORREOS_MULTIPLES = new Set(['22.447.686']); // Melba Arteaga (boletas 2 y 1098: guion vs guion bajo)
+const multiCorreo = (c) => CORREOS_MULTIPLES.has(c.clave) && (c.correos || []).length > 1;
+// Puede recibir por correo: un correo válido, o la excepción con todos válidos.
+const correoOk = (c) => ((c.correos || []).length === 1 || multiCorreo(c)) && (c.correos || []).length > 0 && c.correos.every(correoValido);
 
 async function config(clave) {
     const { rows } = await pool.query('SELECT valor, actualizado_en FROM rifa_config WHERE clave = $1', [clave]);
@@ -258,9 +264,9 @@ function problemasCliente(c, tipo, canales) {
         for (const i of c.info_nuevas || []) if (i.revision === 'rechazada') p.push(`boleta ${n3(i.numero)} rechazada en la revisión`);
     }
     if ((c.celulares || []).length > 1) p.push(`tiene ${c.celulares.length} celulares distintos`);
-    if ((c.correos || []).length > 1) p.push(`tiene ${c.correos.length} correos distintos`);
+    if ((c.correos || []).length > 1 && !multiCorreo(c)) p.push(`tiene ${c.correos.length} correos distintos`);
     const puedeWa = canales.includes('whatsapp') && (c.celulares || []).length === 1 && celularValido(c.celulares[0]);
-    const puedeCorreo = canales.includes('correo') && (c.correos || []).length === 1 && correoValido(c.correos[0]);
+    const puedeCorreo = canales.includes('correo') && correoOk(c);
     if (!puedeWa && !puedeCorreo) p.push('sin celular ni correo válidos para los canales del lote');
     return p;
 }
@@ -269,7 +275,7 @@ function problemasCliente(c, tipo, canales) {
 function canalesCliente(c) {
     const r = [];
     if ((c.celulares || []).length === 1 && celularValido(c.celulares[0])) r.push('whatsapp');
-    if ((c.correos || []).length === 1 && correoValido(c.correos[0])) r.push('correo');
+    if (correoOk(c)) r.push('correo');
     return r;
 }
 const avisoCanal = (cc) => (cc.length === 1 ? `solo ${cc[0] === 'whatsapp' ? 'WhatsApp (sin correo válido)' : 'correo (sin celular válido)'}` : null);
@@ -425,7 +431,7 @@ async function enviarWhatsApp(c, { tipo, prueba, actor, loteId }) {
 }
 
 async function enviarCorreo(c, { tipo, prueba, actor, loteId, destinoPrueba }) {
-    const destino = prueba ? destinoPrueba : c.correos[0];
+    const destino = prueba ? destinoPrueba : (multiCorreo(c) ? c.correos.join(', ') : c.correos[0]);
     const token = crypto.randomBytes(24).toString('hex');
     const { rows: [envio] } = await pool.query(
         `INSERT INTO rifa_oficial_envios (lote_id, clave, tipo, canal, destino, numeros, anuladas, es_prueba, estado, token, actor)
@@ -433,7 +439,7 @@ async function enviarCorreo(c, { tipo, prueba, actor, loteId, destinoPrueba }) {
         [loteId || null, c.clave, tipo, destino || '', c.numeros, c.anuladas, prueba, token, actor]
     );
     try {
-        if (!correoValido(destino)) throw new Error(`Correo inválido: ${destino}`);
+        if (!String(destino || '').split(',').every((d) => correoValido(d))) throw new Error(`Correo inválido: ${destino}`);
         const { rows: imgs } = await pool.query(
             'SELECT numero, imagen, pdf FROM rifa_boletas_oficiales WHERE numero = ANY($1::int[]) ORDER BY numero', [c.numeros] // las anuladas no se envían
         );
@@ -1098,7 +1104,7 @@ function montarOperacion(r, { esPanel }) {
                 if (lote.canales.includes('whatsapp') && c.celulares?.length === 1 && celularValido(c.celulares[0]) && c.wa_pendiente) {
                     canalesCliente.push(await enviarWhatsApp(c, { tipo: lote.tipo, prueba: false, actor: req.actor, loteId: lote.id }));
                 }
-                if (lote.canales.includes('correo') && c.correos?.length === 1 && correoValido(c.correos[0]) && c.correo_pendiente) {
+                if (lote.canales.includes('correo') && correoOk(c) && c.correo_pendiente) {
                     canalesCliente.push(await enviarCorreo(c, { tipo: lote.tipo, prueba: false, actor: req.actor, loteId: lote.id }));
                 }
                 resultados.push({ clave: k, nombre: c.nombre, numeros: c.numeros, canales: canalesCliente });
