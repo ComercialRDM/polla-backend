@@ -963,6 +963,56 @@ function montarOperacion(r, { esPanel }) {
         return res.json({ success: r2.estado === 'enviado', resultado: r2, destino: canal === 'whatsapp' ? 'número de control' : correoPrueba });
     }));
 
+    // POST /correo/reenviar — body: { clave, correo_anterior?, correo_nuevo?, motivo?, dry_run = true, prueba?, correo_prueba? }
+    // Reenvía por correo las boletas YA ENVIADAS de un cliente (p. ej. su correo rebotó).
+    //  - Con correo_nuevo distinto: corrige el correo en sus boletas (solo las filas que
+    //    tenían correo_anterior, que debe ser uno de sus correos actuales) y deja el cambio
+    //    en rifa_eventos. Sin correo_nuevo (o igual): reintenta al mismo correo.
+    //  - Solo las boletas que ya salieron por algún canal (las pendientes van en su lote).
+    //  - prueba: envía el correo de ese cliente al correo de prueba y no cambia nada.
+    //  - dry_run (por defecto): solo muestra lo que haría.
+    r.post('/correo/reenviar', admin, capturar(async (req, res) => {
+        const b = req.body || {};
+        const dryRun = b.dry_run !== false;
+        const prueba = b.prueba === true;
+        const [c] = await clientes([String(b.clave || '')]);
+        if (!c) return res.status(404).json({ success: false, error: 'Cliente no encontrado' });
+        const actuales = c.correos || [];
+        const norm = (x) => String(x || '').trim().toLowerCase();
+        const anterior = norm(b.correo_anterior) || (actuales.length === 1 ? actuales[0] : '');
+        const nuevo = norm(b.correo_nuevo) || anterior;
+        const pendientes = new Set((c.pendientes_info || []).map((i) => i.numero));
+        const numeros = c.numeros.filter((n) => !pendientes.has(n));
+        const problemas = [];
+        if (c.cancelado) problemas.push('canceló la suscripción (no se le envía nada)');
+        for (const x of c.retenidas || []) problemas.push(`boleta ${n3(x.numero)} retenida: ${x.motivo}`);
+        if (!c.ya_recibio || !numeros.length) problemas.push('no tiene boletas enviadas para reenviar (las pendientes van en su lote)');
+        // Sin correo registrado, anterior = '' y el correo nuevo se pone en las filas vacías.
+        if (!anterior && actuales.length) problemas.push(`tiene ${actuales.length} correos: indica correo_anterior`);
+        else if (anterior && !actuales.includes(anterior)) problemas.push(`correo_anterior (${anterior}) no es uno de sus correos actuales (${actuales.join(', ')})`);
+        if (!correoValido(nuevo)) problemas.push(`correo nuevo inválido: ${nuevo}`);
+        if (prueba && !correoValido(norm(b.correo_prueba))) problemas.push('falta correo_prueba válido');
+        const cambia = !!nuevo && nuevo !== anterior;
+        const plan = { clave: c.clave, nombre: c.nombre, numeros, correo_anterior: anterior, correo_nuevo: nuevo, cambia_correo: cambia, prueba };
+        if (problemas.length) return res.status(422).json({ success: false, ...plan, problemas });
+        if (dryRun) return res.json({ success: true, dry_run: true, ...plan });
+        if (cambia && !prueba) {
+            const { rows: filas } = await pool.query(
+                `UPDATE rifa_boletas SET correo = $3 WHERE numero = ANY($1::int[]) AND LOWER(TRIM(COALESCE(correo, ''))) = $2 RETURNING numero`,
+                [[...c.numeros, ...c.anuladas, ...pendientes], anterior, nuevo]
+            );
+            await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) SELECT unnest($1::int[]), 'oficial_correo_corregido', $2, $3`,
+                [filas.map((f) => f.numero), `Correo corregido: ${anterior} → ${nuevo}${b.motivo ? ` (${String(b.motivo).slice(0, 120)})` : ''}`, req.actor]);
+        }
+        const cc = await conTokens({ ...c, numeros, anuladas: [], correos: [nuevo] });
+        const r2 = await enviarCorreo(cc, { tipo: 'oficial', prueba, actor: req.actor, destinoPrueba: norm(b.correo_prueba) });
+        if (!prueba && r2.estado === 'enviado') {
+            await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) SELECT unnest($1::int[]), 'oficial_correo_reenviado', $2, $3`,
+                [numeros, `Correo reenviado a ${nuevo}`, req.actor]);
+        }
+        return res.json({ success: r2.estado === 'enviado', ...plan, resultado: r2 });
+    }));
+
     // POST /lotes — body: { tipo, claves: [...], canales: ['whatsapp','correo'], dry_run, confirmacion?, codigo_2fa? }
     // Crea un lote aprobado con una lista cerrada de clientes. Rechaza el lote entero
     // si algún cliente no pasa el filtro 1 o ya está en otro lote activo.
