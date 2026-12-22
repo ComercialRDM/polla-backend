@@ -129,6 +129,9 @@ pool.query(`
         creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS rifa_oficial_recordatorios_clave ON rifa_oficial_recordatorios (clave);
+    -- Ronda 1 = primer recordatorio; ronda 2 = segundo (solo a quien recibió el primero y sigue sin responder).
+    ALTER TABLE rifa_oficial_tandas_rec ADD COLUMN IF NOT EXISTS ronda SMALLINT NOT NULL DEFAULT 1;
+    ALTER TABLE rifa_oficial_recordatorios ADD COLUMN IF NOT EXISTS ronda SMALLINT NOT NULL DEFAULT 1;
     ALTER TABLE rifa_oficial_lotes ADD COLUMN IF NOT EXISTS numeros INTEGER[];
     -- TRUE = oficial generada en vivo por el backend (boleta nueva, no de la reemisión).
     ALTER TABLE rifa_boletas_oficiales ADD COLUMN IF NOT EXISTS en_vivo BOOLEAN NOT NULL DEFAULT FALSE;
@@ -524,7 +527,7 @@ async function pruebaValidada(tipo, canal) {
 
 // ── Permisos ─────────────────────────────────────────────────────────────────
 // Operador (clave X-Oficial-Operador): acceso total, sin pasos extra.
-// ── Recordatorio de confirmación (una sola vez por cliente) ─────────────────
+// ── Recordatorio de confirmación (máximo dos por cliente, en dos rondas) ────
 // Para quien recibió sus boletas oficiales y no ha respondido si sus datos están bien:
 //  A) WhatsApp, vio sus boletas hace 3–22 h (ventana de 24 h abierta): se le reenvía
 //     la pregunta de confirmación (flow_ns_oficial_confirmar). No usa plantilla.
@@ -532,13 +535,18 @@ async function pruebaValidada(tipo, canal) {
 //     de utilidad de recordatorio (flow_ns_oficial_recordatorio).
 //  C) Solo correo, 48 h sin respuesta: correo de recordatorio con los mismos botones.
 // No se le recuerda a quien ya respondió (ok/error/duda), canceló, tiene boletas
-// retenidas o ya recibió un recordatorio. Salen en TANDAS aprobadas, con el
+// retenidas o ya recibió el recordatorio de esa ronda. Ronda 2: solo para quien
+// recibió el primero hace al menos RIFA_REC_R2_H horas (36) y sigue sin responder.
+// Salen en TANDAS aprobadas, con el
 // interruptor activo, con prueba previa de cada caso y solo en horario de oficina.
 const CASOS_REC = new Set(['A', 'B', 'C']);
 const HORAS_REC = () => ({
     aMin: Number(process.env.RIFA_REC_A_MIN_H || 3), aMax: Number(process.env.RIFA_REC_A_MAX_H || 22),
     b: Number(process.env.RIFA_REC_B_H || 24), c: Number(process.env.RIFA_REC_C_H || 48),
+    r2: Number(process.env.RIFA_REC_R2_H || 36),
 });
+const RONDAS_REC = new Set([1, 2]);
+const leerRonda = (v) => (v === undefined || v === null || v === '' ? 1 : Number(v));
 
 function enHorarioOficina(fecha = new Date()) {
     if (process.env.RIFA_REC_SIN_HORARIO === '1') return true;
@@ -546,7 +554,7 @@ function enHorarioOficina(fecha = new Date()) {
     return h >= 8 && h < 19;
 }
 
-async function estadoRecordatorios(claves, { tandaId } = {}) {
+async function estadoRecordatorios(claves, { tandaId, ronda = 1 } = {}) {
     const lista = await clientes(claves);
     const { rows: envios } = await pool.query(
         `SELECT DISTINCT ON (clave, canal) id, clave, canal, destino, subscriber_id, enviado_en, imagenes_en, respondido_en, token
@@ -562,9 +570,10 @@ async function estadoRecordatorios(claves, { tandaId } = {}) {
     );
     const respondidas = new Set(resp.map((r) => r.numero));
     const { rows: recs } = await pool.query(
-        `SELECT DISTINCT clave FROM rifa_oficial_recordatorios WHERE NOT es_prueba AND estado IN ('enviando', 'enviado')`
+        `SELECT clave, COUNT(*)::int AS n, MAX(COALESCE(enviado_en, creado_en)) AS ultimo
+           FROM rifa_oficial_recordatorios WHERE NOT es_prueba AND estado IN ('enviando', 'enviado') GROUP BY clave`
     );
-    const yaRecordados = new Set(recs.map((r) => r.clave));
+    const recordados = new Map(recs.map((r) => [r.clave, r]));
     const { rows: tandas } = await pool.query(
         `SELECT DISTINCT UNNEST(claves) AS clave FROM rifa_oficial_tandas_rec WHERE estado IN ('aprobada', 'enviando') AND id <> $1`,
         [tandaId || 0]
@@ -580,7 +589,13 @@ async function estadoRecordatorios(claves, { tandaId } = {}) {
         if (c.cancelado) return { ...base, caso: null, motivo: 'canceló la suscripción' };
         if (c.retenidas.length) return { ...base, caso: null, motivo: 'tiene boletas retenidas' };
         if (c.numeros.some((n) => respondidas.has(n))) return { ...base, caso: null, motivo: 'ya respondió' };
-        if (yaRecordados.has(c.clave)) return { ...base, caso: null, motivo: 'ya recibió su recordatorio' };
+        const rec = recordados.get(c.clave);
+        if (ronda === 1 && rec) return { ...base, caso: null, motivo: 'ya recibió su recordatorio' };
+        if (ronda === 2) {
+            if (!rec) return { ...base, caso: null, motivo: 'todavía no ha recibido el primer recordatorio' };
+            if (rec.n >= 2) return { ...base, caso: null, motivo: 'ya recibió sus dos recordatorios' };
+            if (horas(rec.ultimo) < H.r2) return { ...base, caso: null, motivo: `el primer recordatorio fue hace menos de ${H.r2} h` };
+        }
         if (enTanda.has(c.clave)) return { ...base, caso: null, motivo: 'ya está en una tanda de recordatorios' };
         if (e.whatsapp) {
             const w = e.whatsapp;
@@ -600,15 +615,15 @@ async function estadoRecordatorios(claves, { tandaId } = {}) {
 }
 
 // Envía un recordatorio (real o de prueba). x = elemento de estadoRecordatorios.
-async function enviarRecordatorio(x, caso, { prueba, actor, tandaId, correoPrueba }) {
+async function enviarRecordatorio(x, caso, { prueba, actor, tandaId, correoPrueba, ronda = 1 }) {
     const canal = caso === 'C' ? 'correo' : 'whatsapp';
     let destino = '';
     if (canal === 'whatsapp') destino = prueba ? NUMERO_COPIA_CONTROL : x.envio_wa.destino;
     else destino = prueba ? String(correoPrueba || '') : x.envio_correo.destino;
     const { rows: [rec] } = await pool.query(
-        `INSERT INTO rifa_oficial_recordatorios (tanda_id, clave, caso, canal, destino, envio_id, es_prueba, estado, actor)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'enviando', $8) RETURNING id`,
-        [tandaId || null, x.clave, caso, canal, destino, (canal === 'whatsapp' ? x.envio_wa?.id : x.envio_correo?.id) || null, prueba, actor]
+        `INSERT INTO rifa_oficial_recordatorios (tanda_id, clave, caso, canal, destino, envio_id, es_prueba, estado, actor, ronda)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'enviando', $8, $9) RETURNING id`,
+        [tandaId || null, x.clave, caso, canal, destino, (canal === 'whatsapp' ? x.envio_wa?.id : x.envio_correo?.id) || null, prueba, actor, ronda]
     );
     try {
         if (caso === 'A' || caso === 'B') {
@@ -654,7 +669,7 @@ async function enviarRecordatorio(x, caso, { prueba, actor, tandaId, correoPrueb
         await pool.query(`UPDATE rifa_oficial_recordatorios SET estado = 'enviado', enviado_en = NOW() WHERE id = $1`, [rec.id]);
         if (!prueba) {
             await pool.query(`INSERT INTO rifa_eventos (numero, accion, detalle, actor) SELECT unnest($1::int[]), 'oficial_recordatorio', $2, $3`,
-                [x.numeros, `Recordatorio caso ${caso} por ${canal}${tandaId ? ` · tanda ${tandaId}` : ''}`, actor]);
+                [x.numeros, `Recordatorio${ronda === 2 ? ' 2' : ''} caso ${caso} por ${canal}${tandaId ? ` · tanda ${tandaId}` : ''}`, actor]);
         }
         return { estado: 'enviado' };
     } catch (err) {
@@ -1283,11 +1298,13 @@ function montarOperacion(r, { esPanel }) {
     }));
 
     // ── Recordatorios de confirmación ─────────────────────────────────────────
-    // GET /recordatorios?caso=A|B|C&cantidad=50 — conteos, propuesta, tandas y pruebas.
+    // GET /recordatorios?caso=A|B|C&cantidad=50&ronda=1|2 — conteos, propuesta, tandas y pruebas.
     r.get('/recordatorios', capturar(async (req, res) => {
         const caso = CASOS_REC.has(req.query.caso) ? req.query.caso : 'A';
+        const ronda = leerRonda(req.query.ronda);
+        if (!RONDAS_REC.has(ronda)) return res.status(400).json({ success: false, error: 'ronda inválida (1 o 2)' });
         const cantidad = Math.min(Math.max(Number(req.query.cantidad) || 50, 1), 60);
-        const todos = await estadoRecordatorios();
+        const todos = await estadoRecordatorios(undefined, { ronda });
         const conteo = { A: 0, B: 0, C: 0 };
         const motivos = {};
         for (const x of todos) {
@@ -1299,7 +1316,7 @@ function montarOperacion(r, { esPanel }) {
             .map((x) => ({ clave: x.clave, nombre: x.nombre, numeros: x.numeros, sedes: x.sedes,
                 destino: caso === 'C' ? x.envio_correo?.destino : x.envio_wa?.destino }));
         const { rows: tandas } = await pool.query(
-            `SELECT t.id, t.caso, t.estado, t.motivo, t.aprobado_por, t.creado_en, CARDINALITY(t.claves)::int AS clientes,
+            `SELECT t.id, t.caso, t.ronda, t.estado, t.motivo, t.aprobado_por, t.creado_en, CARDINALITY(t.claves)::int AS clientes,
                     COUNT(r.id) FILTER (WHERE r.estado = 'enviado')::int AS enviados,
                     COUNT(r.id) FILTER (WHERE r.estado = 'fallido')::int AS fallidos,
                     COUNT(r.id) FILTER (WHERE r.estado IN ('omitido', 'cancelado'))::int AS omitidos
@@ -1314,7 +1331,7 @@ function montarOperacion(r, { esPanel }) {
                FROM rifa_oficial_recordatorios r WHERE NOT r.es_prueba AND r.estado = 'enviado'`
         );
         return res.json({
-            success: true, caso, conteo, no_aplica: motivos, propuesta, tandas, efecto, horas: HORAS_REC(),
+            success: true, caso, ronda, conteo, no_aplica: motivos, propuesta, tandas, efecto, horas: HORAS_REC(),
             en_horario: enHorarioOficina(),
             pruebas_ok: { A: await pruebaRecValidada('A'), B: await pruebaRecValidada('B'), C: await pruebaRecValidada('C') },
             flow_ns_oficial_recordatorio: (await config('flow_ns_oficial_recordatorio'))?.valor || null,
@@ -1336,9 +1353,11 @@ function montarOperacion(r, { esPanel }) {
         return res.json({ success: r2.estado === 'enviado', resultado: r2, destino: caso === 'C' ? correoPrueba : 'número de control' });
     }));
 
-    // POST /recordatorios/tandas — body: { caso, claves, dry_run, confirmacion?, codigo_2fa? }
+    // POST /recordatorios/tandas — body: { caso, claves, ronda?, dry_run, confirmacion?, codigo_2fa? }
     r.post('/recordatorios/tandas', (req, res, next) => (req.body?.dry_run === false ? admin2fa(req, res, next) : next()), capturar(async (req, res) => {
         const { caso, claves = [], dry_run: dryRun = true } = req.body || {};
+        const ronda = leerRonda(req.body?.ronda);
+        if (!RONDAS_REC.has(ronda)) return res.status(400).json({ success: false, error: 'ronda inválida (1 o 2)' });
         if (!CASOS_REC.has(caso) || !Array.isArray(claves) || !claves.length || claves.length > 60) {
             return res.status(400).json({ success: false, error: 'Tanda inválida (caso A/B/C y de 1 a 60 clientes)' });
         }
@@ -1346,7 +1365,7 @@ function montarOperacion(r, { esPanel }) {
         if (esPanel && dryRun === false && String(req.body?.confirmacion || '').trim() !== String(unicas.length)) {
             return res.status(400).json({ success: false, error: `Para aprobar escribe el número de clientes de la tanda (${unicas.length}).` });
         }
-        const estado = new Map((await estadoRecordatorios(unicas)).map((x) => [x.clave, x]));
+        const estado = new Map((await estadoRecordatorios(unicas, { ronda })).map((x) => [x.clave, x]));
         const revision = unicas.map((k) => {
             const x = estado.get(k);
             if (!x) return { clave: k, problemas: ['no existe'] };
@@ -1357,15 +1376,15 @@ function montarOperacion(r, { esPanel }) {
         });
         const conProblemas = revision.filter((x) => x.problemas.length);
         if (conProblemas.length || dryRun) {
-            return res.status(conProblemas.length ? 422 : 200).json({ success: !conProblemas.length, dry_run: !!dryRun, clientes: unicas.length, revision });
+            return res.status(conProblemas.length ? 422 : 200).json({ success: !conProblemas.length, dry_run: !!dryRun, ronda, clientes: unicas.length, revision });
         }
         if (!(await pruebaRecValidada(caso))) {
             return res.status(409).json({ success: false, error: `Falta la prueba del recordatorio caso ${caso} en el número/correo de control.` });
         }
         const { rows: [t] } = await pool.query(
-            `INSERT INTO rifa_oficial_tandas_rec (caso, claves, aprobado_por) VALUES ($1, $2, $3) RETURNING id`, [caso, unicas, req.actor]
+            `INSERT INTO rifa_oficial_tandas_rec (caso, claves, aprobado_por, ronda) VALUES ($1, $2, $3, $4) RETURNING id`, [caso, unicas, req.actor, ronda]
         );
-        return res.json({ success: true, tanda_id: t.id, clientes: unicas.length, revision });
+        return res.json({ success: true, tanda_id: t.id, ronda, clientes: unicas.length, revision });
     }));
 
     // POST /recordatorios/tandas/:id/avanzar — envía hasta 10 (interruptor activo y horario de oficina).
@@ -1384,13 +1403,14 @@ function montarOperacion(r, { esPanel }) {
             const { rows: hechos } = await pool.query('SELECT DISTINCT clave FROM rifa_oficial_recordatorios WHERE tanda_id = $1', [t.id]);
             const ya = new Set(hechos.map((h) => h.clave));
             const siguientes = t.claves.filter((k) => !ya.has(k)).slice(0, cantidad);
-            const estado = new Map((await estadoRecordatorios(siguientes, { tandaId: t.id })).map((x) => [x.clave, x]));
+            const ronda = Number(t.ronda) || 1;
+            const estado = new Map((await estadoRecordatorios(siguientes, { tandaId: t.id, ronda })).map((x) => [x.clave, x]));
             const resultados = [];
             for (const k of siguientes) {
                 const { rows: [viva] } = await pool.query('SELECT estado FROM rifa_oficial_tandas_rec WHERE id = $1', [t.id]);
                 if (!['aprobada', 'enviando'].includes(viva.estado)) break;
                 // Se vuelve a revisar justo antes: si ya respondió o cambió de caso, no se le envía.
-                const x = (await estadoRecordatorios([k], { tandaId: t.id }))[0] || estado.get(k);
+                const x = (await estadoRecordatorios([k], { tandaId: t.id, ronda }))[0] || estado.get(k);
                 if (!x || x.caso !== t.caso) {
                     const motivo = !x ? 'ya no existe' : x.caso ? `ahora le corresponde el caso ${x.caso}` : x.motivo;
                     await pool.query(
@@ -1400,7 +1420,7 @@ function montarOperacion(r, { esPanel }) {
                     resultados.push({ clave: k, estado: 'omitido', detalle: motivo });
                     continue;
                 }
-                const r3 = await enviarRecordatorio(x, t.caso, { prueba: false, actor: req.actor, tandaId: t.id });
+                const r3 = await enviarRecordatorio(x, t.caso, { prueba: false, actor: req.actor, tandaId: t.id, ronda });
                 resultados.push({ clave: k, nombre: x.nombre, ...r3 });
                 const { rows: [f] } = await pool.query(
                     `SELECT COUNT(*) FILTER (WHERE estado = 'fallido')::int AS n FROM rifa_oficial_recordatorios WHERE tanda_id = $1`, [t.id]
