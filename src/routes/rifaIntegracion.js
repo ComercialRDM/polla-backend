@@ -19,7 +19,8 @@ const { obtenerIp } = require('../utils/request');
 // }
 //
 // Reglas (acordadas con el negocio):
-// - Participan facturas del 01-oct al 20-dic-2026, PAGADAS (saldo 0): una boleta
+// - Participan facturas del 01-oct-2026 al 28-ene-2027 (términos y condiciones
+//   publicados y Resolución 103 de Edusuerte), PAGADAS (saldo 0): una boleta
 //   por cada $100.000 pagados.
 // - Las 3 sedes: las facturas abiertas (sin pagar en Alegra) TAMBIÉN generan
 //   boleta y siguen el flujo normal de aprobación y envío; la boleta queda
@@ -37,7 +38,7 @@ const { obtenerIp } = require('../utils/request');
 //   (POST /api/rifa/oficial/operador/oficiales/completar o el panel).
 
 const DESDE = '2026-10-01';
-const HASTA = '2026-12-20';
+const HASTA = '2027-01-28';
 const VALOR_BOLETA = 100000;
 const SEDES = { viva: 'Viva', aranjuez: 'Aranjuez', buenavista: 'Buenavista' };
 const SEDES_SIN_ESPERAR_PAGO = new Set(['Viva', 'Aranjuez', 'Buenavista']);
