@@ -2,8 +2,9 @@ name: Backup polla-db a Cloudflare R2
 
 on:
   schedule:
-    # Aproximadamente cada 3 días (día del mes 1,4,7,...) a las 07:00 UTC (02:00 hora Colombia)
-    - cron: '0 7 */3 * *'
+    # Diario a las 07:00 UTC (02:00 hora Colombia). Se pasó de cada 3 días a diario
+    # el 23-dic-2026 (auditoría del sorteo); se puede volver a */3 después del 29-ene-2027.
+    - cron: '0 7 * * *'
   workflow_dispatch:
 
 jobs:

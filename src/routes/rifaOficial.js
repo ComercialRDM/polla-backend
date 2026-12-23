@@ -135,7 +135,11 @@ pool.query(`
     ALTER TABLE rifa_oficial_lotes ADD COLUMN IF NOT EXISTS numeros INTEGER[];
     -- TRUE = oficial generada en vivo por el backend (boleta nueva, no de la reemisión).
     ALTER TABLE rifa_boletas_oficiales ADD COLUMN IF NOT EXISTS en_vivo BOOLEAN NOT NULL DEFAULT FALSE;
-`).catch((err) => console.error('[rifa-oficial] Error migrando:', err.message));
+`).catch((err) => console.error('[rifa-oficial] Error migrando:', err.message))
+    // Protecciones de integridad (historial de solo agregar, boletas sin borrado, registro de cambios).
+    .then(() => require('../services/rifaAuditoria').asegurarAuditoria())
+    .then((r) => r && console.log(`[rifa-auditoria] ${r.instaladas ? 'instaladas' : 'activas'}${r.ok ? '' : ' — FALTAN: ' + r.faltan.join(', ')}`))
+    .catch((err) => console.error('[rifa-auditoria] Error instalando protecciones:', err.message));
 
 const BACKEND = () => process.env.BACKEND_URL || 'https://polla-backend-cz6u.onrender.com';
 const urlImagen = (token) => `${BACKEND()}/api/rifa/oficial/${token}.jpg`;
